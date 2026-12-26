@@ -1,7 +1,13 @@
 import shutil
 from django.conf import settings
 from django.core.checks import Error, Warning, register
-from .conf import FFMPEG_PATH, FFPROBE_PATH, ALLOWED_VIDEO_EXTENSIONS
+from .conf import (
+    FFMPEG_PATH,
+    FFPROBE_PATH,
+    ALLOWED_VIDEO_EXTENSIONS,
+    CLIENT_IP_HEADER,
+    TRUSTED_PROXIES,
+)
 
 
 @register()
@@ -86,6 +92,24 @@ def check_transient_dev_secret_key(app_configs, **kwargs):
                 "survive restarts.",
                 hint="Set DJANGO_SECRET_KEY to a stable value even in local development.",
                 id="board.W004",
+            )
+        ]
+    return []
+
+
+@register()
+def check_proxy_ip_config(app_configs, **kwargs):
+    """
+    Warns if forwarded IP headers are enabled without restricting trusted proxies.
+    """
+    use_xff = getattr(settings, 'USE_X_FORWARDED_FOR', False)
+    if (use_xff or CLIENT_IP_HEADER) and not TRUSTED_PROXIES:
+        return [
+            Warning(
+                "A forwarded client IP header is configured without TRUSTED_PROXIES. "
+                "Forwarded headers will be ignored until TRUSTED_PROXIES is set.",
+                hint="Configure TRUSTED_PROXIES (e.g. ['127.0.0.1'] or ['unix']) in board/config.py.",
+                id="board.W005",
             )
         ]
     return []

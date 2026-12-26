@@ -16,7 +16,7 @@ urlpatterns = [
     path('<slug:uri>/catalog/', views.catalog, name='catalog'),
     path('<slug:uri>/archive/', views.archive_view, name='archive'),
     path('<slug:uri>/res/<int:thread_id>/', views.thread_detail, name='thread'),
-    path('<str:uri>/res/<int:thread_id>/updates/', views.thread_updates, name='thread_updates'),
+    path('<slug:uri>/res/<int:thread_id>/updates/', views.thread_updates, name='thread_updates'),
 
     # Post deletion and reporting
     path('<slug:uri>/delete/', views.delete_post_view, name='delete_post'),

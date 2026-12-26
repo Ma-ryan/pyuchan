@@ -1,14 +1,16 @@
-from collections import defaultdict
 from datetime import timedelta
+from functools import wraps
+import ipaddress
 
 from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth.decorators import user_passes_test
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.core.exceptions import ValidationError
 from django.core.paginator import Paginator, EmptyPage, PageNotAnInteger
-from django.db.models import Prefetch, Count, Q, F
-from django.http import HttpResponseBadRequest, JsonResponse, Http404, HttpResponse
+from django.db import transaction
+from django.db.models import Count, Q, F
+from django.db.models.functions import Greatest
+from django.http import HttpResponseBadRequest, HttpResponseForbidden, JsonResponse, Http404, HttpResponse
 from django.shortcuts import render, get_object_or_404, redirect
 from django.template.loader import render_to_string
 from django.urls import reverse
@@ -17,17 +19,21 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 
 from .captcha import (
+    check_captcha_rate_limit,
     generate_captcha_challenge,
-    get_captcha_text,
-    render_captcha_image,
+    get_or_render_captcha_image,
     is_captcha_required,
 )
 from .conf import (
+    CLIENT_IP_HEADER,
     DEFAULT_BAN_DURATION_DAYS,
+    MAX_BAN_DURATION_DAYS,
+    MAX_THREAD_UPDATES_BATCH,
     THREADS_PER_PAGE,
     ARCHIVE_RETENTION_DAYS,
     REPORTS_PER_WINDOW,
     REPORT_WINDOW_SECONDS,
+    TRUSTED_PROXIES,
 )
 from .dnsbl import ProxyBlockedException
 from .forms import PostForm
@@ -45,21 +51,112 @@ from .services import (
     DuplicatePostException,
     WordBlockedException,
     ThreadFullException,
+    ThreadLockedException,
+    ThreadArchivedException,
     log_staff_action,
     move_thread_to_board,
 )
 
+MAX_DELETION_PASSWORD_LENGTH = 32
+
+
+def _get_security_cache():
+    return caches['security'] if 'security' in settings.CACHES else cache
+
+
+def _parse_trusted_networks(entries) -> tuple[bool, list]:
+    trust_unix = False
+    networks = []
+    for entry in entries or ():
+        item = str(entry).strip()
+        if not item:
+            continue
+        if item.lower() == 'unix':
+            trust_unix = True
+            continue
+        try:
+            networks.append(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+    return trust_unix, networks
+
+
+def _is_trusted_proxy(remote_addr: str, trust_unix: bool, networks: list) -> bool:
+    if not remote_addr:
+        return trust_unix
+    try:
+        addr_obj = ipaddress.ip_address(remote_addr)
+    except ValueError:
+        return False
+    return any(addr_obj in net for net in networks)
+
+
+def _normalize_ip(raw_ip: str) -> str:
+    candidate = (raw_ip or '').strip()
+    if not candidate:
+        return ''
+    try:
+        return ipaddress.ip_address(candidate).compressed
+    except ValueError:
+        return ''
+
 
 def get_client_ip(request):
-    if getattr(settings, 'USE_X_FORWARDED_FOR', False):
-        x_forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
-        if x_forwarded_for:
-            return x_forwarded_for.split(',')[0].strip()
-    return request.META.get('REMOTE_ADDR', '')
+    """
+    Extracts and validates the client IP address. Forwarded headers are only
+    honored when REMOTE_ADDR belongs to TRUSTED_PROXIES (or 'unix' when empty).
+    For X-Forwarded-For, walks right-to-left skipping trusted proxy hops so
+    client-supplied leftmost entries cannot spoof the IP.
+    """
+    remote_addr = (request.META.get('REMOTE_ADDR') or '').strip()
+    trusted_entries = getattr(settings, 'TRUSTED_PROXIES', TRUSTED_PROXIES)
+    header_name = getattr(settings, 'CLIENT_IP_HEADER', CLIENT_IP_HEADER)
+    if not header_name and getattr(settings, 'USE_X_FORWARDED_FOR', False):
+        header_name = 'HTTP_X_FORWARDED_FOR'
+
+    trust_unix, networks = _parse_trusted_networks(trusted_entries)
+
+    if header_name and _is_trusted_proxy(remote_addr, trust_unix, networks):
+        header_val = request.META.get(header_name, '')
+        if header_val:
+            if header_name == 'HTTP_X_FORWARDED_FOR':
+                parts = [p.strip() for p in header_val.split(',') if p.strip()]
+                for part in reversed(parts):
+                    norm = _normalize_ip(part)
+                    if not norm:
+                        continue
+                    addr_obj = ipaddress.ip_address(norm)
+                    if any(addr_obj in net for net in networks):
+                        continue
+                    return norm
+            else:
+                norm = _normalize_ip(header_val)
+                if norm:
+                    return norm
+
+    return _normalize_ip(remote_addr)
 
 
 def is_staff_check(user):
     return user.is_authenticated and user.is_staff
+
+
+def require_staff_permission(perm: str):
+    """
+    Ensures the requester is an authenticated staff member holding the
+    required Django permission (superusers satisfy all permissions).
+    Returns 403 Forbidden for authenticated users lacking the permission.
+    """
+    def decorator(view_func):
+        @wraps(view_func)
+        def _wrapped(request, *args, **kwargs):
+            if not request.user.is_authenticated:
+                return redirect(f"{reverse('admin:login')}?next={request.get_full_path()}")
+            if not (request.user.is_staff and request.user.has_perm(perm)):
+                return HttpResponseForbidden("You do not have permission to perform this moderation action.")
+            return view_func(request, *args, **kwargs)
+        return _wrapped
+    return decorator
 
 
 def get_safe_redirect(request, fallback_url: str):
@@ -81,7 +178,7 @@ def root_index(request):
 
 
 @require_POST
-@user_passes_test(is_staff_check)
+@require_staff_permission('board.change_thread')
 def mod_move_thread(request, uri, thread_id):
     # Scope the thread to the board named in the URL.
     get_object_or_404(Thread, id=thread_id, board__uri=uri)
@@ -98,7 +195,7 @@ def mod_move_thread(request, uri, thread_id):
 
 
 @require_POST
-@user_passes_test(is_staff_check)
+@require_staff_permission('board.change_post')
 def mod_notice_post(request, uri):
     board = get_object_or_404(Board, uri=uri)
     post_id = request.POST.get('post_id', '').strip()
@@ -153,6 +250,7 @@ def archive_view(request, uri):
             'op': op,
             'snippet': snippet,
             'post_count': t.post_count,
+            'reply_count': max(0, t.post_count - 1),
             'image_count': t.image_replies_count,
         })
 
@@ -164,21 +262,30 @@ def archive_view(request, uri):
 
 
 def captcha_image(request):
+    client_ip = get_client_ip(request)
+    if not check_captcha_rate_limit(client_ip):
+        return HttpResponse("Too many CAPTCHA requests. Please wait a moment.", status=429)
+
     if request.GET.get('json') == '1':
         _, token = generate_captcha_challenge()
-        return JsonResponse({
+        resp = JsonResponse({
             'token': token,
             'img_url': f"{reverse('board:captcha_image')}?token={token}"
         })
+        resp['Cache-Control'] = 'no-store'
+        return resp
 
     token = request.GET.get('token', '').strip()
-    text = get_captcha_text(token) if token else None
+    if not token:
+        return HttpResponseBadRequest("CAPTCHA token required.")
 
-    if not text:
-        text, _ = generate_captcha_challenge()
+    png_bytes = get_or_render_captcha_image(token)
+    if not png_bytes:
+        return HttpResponse("CAPTCHA token not found or expired.", status=404)
 
-    img_io = render_captcha_image(text)
-    return HttpResponse(img_io.getvalue(), content_type='image/png')
+    resp = HttpResponse(png_bytes, content_type='image/png')
+    resp['Cache-Control'] = 'no-store'
+    return resp
 
 
 def thread_updates(request, uri, thread_id):
@@ -190,9 +297,9 @@ def thread_updates(request, uri, thread_id):
 
     posts = list(
         thread.posts
-        .filter(post_num__gt=after_post_num)
+        .filter(is_op=False, post_num__gt=after_post_num)
         .prefetch_related('backlinks__board')
-        .order_by('post_num')
+        .order_by('post_num')[:MAX_THREAD_UPDATES_BATCH]
     )
 
     op_post = thread.posts.filter(is_op=True).first()
@@ -230,6 +337,8 @@ def thread_updates(request, uri, thread_id):
         'last_num': new_last_num,
         'is_locked': thread.is_locked,
         'is_sticky': thread.is_sticky,
+        'is_archived': thread.is_archived,
+        'can_reply': (not thread.is_archived) and (not thread.is_locked or is_staff),
     })
 
 
@@ -237,35 +346,58 @@ def thread_updates(request, uri, thread_id):
 def report_post(request, uri):
     board = get_object_or_404(Board, uri=uri)
     post_ids = request.POST.getlist('delete_post')[:10]
-    reason = request.POST.get('report_reason', '').strip() or 'Rule violation'
+    reason = (request.POST.get('report_reason', '').strip() or 'Rule violation')[:255]
 
     if not post_ids:
         messages.error(request, "No posts selected to report.")
         return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
 
     client_ip = get_client_ip(request)
-    success_count = 0
-
-    # Per-IP rate limit: at most REPORTS_PER_WINDOW new reports per window,
-    # in addition to the per-post 1-hour dedupe inside create_post_report().
+    sec_cache = _get_security_cache()
     report_key = f"report_limit:{client_ip}"
-    reports_used = cache.get(report_key, 0)
-    if reports_used >= REPORTS_PER_WINDOW:
-        messages.error(request, "Too many reports from your connection. Please try again later.")
-        return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
+    success_count = 0
+    rate_limited = False
 
     for pid in post_ids:
         try:
-            ok, _ = create_post_report(int(pid), reason, client_ip)
-            if ok:
-                success_count += 1
+            pid_int = int(pid)
         except (ValueError, TypeError):
             continue
 
+        # Atomically claim a report slot before creating the report so neither
+        # batch submissions nor concurrent requests can exceed REPORTS_PER_WINDOW.
+        if sec_cache.add(report_key, 1, timeout=REPORT_WINDOW_SECONDS):
+            used = 1
+        else:
+            try:
+                used = sec_cache.incr(report_key)
+            except ValueError:
+                sec_cache.set(report_key, 1, timeout=REPORT_WINDOW_SECONDS)
+                used = 1
+
+        if used > REPORTS_PER_WINDOW:
+            try:
+                sec_cache.decr(report_key)
+            except ValueError:
+                pass
+            rate_limited = True
+            break
+
+        ok, _ = create_post_report(pid_int, reason, client_ip, board=board)
+        if ok:
+            success_count += 1
+        else:
+            try:
+                sec_cache.decr(report_key)
+            except ValueError:
+                pass
+
     if success_count > 0:
-        cache.set(report_key, reports_used + success_count, timeout=REPORT_WINDOW_SECONDS)
         messages.success(request, f"Reported {success_count} post(s).")
-    else:
+    if rate_limited:
+        messages.error(request, "Too many reports from your connection. Please try again later.")
+    elif success_count == 0:
         messages.error(request, "Unable to report selected post(s).")
 
     return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
@@ -275,14 +407,14 @@ def report_post(request, uri):
 def delete_post_view(request, uri):
     board = get_object_or_404(Board, uri=uri)
 
-    # 1. Throttle repeated failed deletion passwords per IP
+    # 1. Throttle repeated failed deletion passwords per IP in isolated security cache
     client_ip = get_client_ip(request)
+    sec_cache = _get_security_cache()
     fail_cache_key = f"del_fail:{client_ip}"
-    failed_attempts = cache.get(fail_cache_key, 0)
-    if failed_attempts >= 5:
+    if sec_cache.get(fail_cache_key, 0) >= 5:
         return HttpResponseBadRequest("Too many failed deletion attempts. Please wait 5 minutes.")
 
-    # 2. Cap post IDs at 10
+    # 2. Cap post IDs at 10 and bound password length before PBKDF2 hashing
     post_ids = request.POST.getlist('delete_post')[:10]
     password = request.POST.get('password', '').strip()
     file_only = request.POST.get('file_only') == 'on'
@@ -293,36 +425,48 @@ def delete_post_view(request, uri):
     if not password:
         return HttpResponseBadRequest("Deletion password required.")
 
+    if len(password) > MAX_DELETION_PASSWORD_LENGTH:
+        return HttpResponseBadRequest("Invalid password length.")
+
     thread_deleted = False
-    any_success = False
-    request_failures = 0
+    success_count = 0
+    last_error = ""
 
     for pid in post_ids:
-        # Break immediately once 5 failures are accumulated
-        if failed_attempts >= 5:
+        if sec_cache.get(fail_cache_key, 0) >= 5:
+            last_error = "Too many failed deletion attempts. Please wait 5 minutes."
             break
 
         try:
-            success, msg, is_thread_removal = delete_post_or_file(int(pid), password, file_only=file_only)
-            if success:
-                any_success = True
-                if is_thread_removal:
-                    thread_deleted = True
-            elif msg == "Invalid password.":
-                # Only genuine wrong-password failures count toward the lockout.
-                # A batch that contains at least one wrong password never resets
-                # the counter, even if one of the attacker's own posts succeeds
-                # in the same request (piggybacked horizontal spray).
-                request_failures += 1
-                failed_attempts += 1
-                cache.set(fail_cache_key, failed_attempts, timeout=300)
+            pid_int = int(pid)
         except ValueError:
             continue
 
-    # Clean slate only when this request had a success and zero
-    # wrong-password failures of its own (pre-existing counter excluded).
-    if any_success and request_failures == 0:
-        cache.delete(fail_cache_key)
+        success, msg, is_thread_removal = delete_post_or_file(
+            pid_int,
+            password,
+            file_only=file_only,
+            board=board,
+        )
+        if success:
+            success_count += 1
+            if is_thread_removal:
+                thread_deleted = True
+        else:
+            last_error = msg
+            if msg == "Invalid password.":
+                # Atomically increment failure count. Never clear the lockout counter
+                # upon deleting another post — let the 5-minute TTL expire naturally.
+                if not sec_cache.add(fail_cache_key, 1, timeout=300):
+                    try:
+                        sec_cache.incr(fail_cache_key)
+                    except ValueError:
+                        sec_cache.set(fail_cache_key, 1, timeout=300)
+
+    if success_count > 0:
+        messages.success(request, f"Deleted {success_count} item(s).")
+    elif last_error:
+        messages.error(request, last_error)
 
     if thread_deleted:
         return redirect('board:index', uri=board.uri)
@@ -331,7 +475,7 @@ def delete_post_view(request, uri):
 
 
 @require_POST
-@user_passes_test(is_staff_check)
+@require_staff_permission('board.delete_post')
 def mod_delete_post(request, uri):
     board = get_object_or_404(Board, uri=uri)
     post_ids = request.POST.getlist('delete_post')
@@ -340,12 +484,20 @@ def mod_delete_post(request, uri):
     thread_deleted = False
     for pid in post_ids:
         try:
-            post = Post.objects.select_related('thread').get(id=int(pid), board=board)
+            pid_int = int(pid)
+        except ValueError:
+            continue
+
+        with transaction.atomic():
+            try:
+                post = Post.objects.select_for_update().select_related('thread').get(id=pid_int, board=board)
+            except Post.DoesNotExist:
+                continue
+
             thread = post.thread
 
             if file_only:
                 delete_post_media(post)
-                post.save()
                 log_staff_action(
                     staff_user=request.user,
                     action='delete_file',
@@ -375,8 +527,9 @@ def mod_delete_post(request, uri):
                     p_num = post.post_num
                     p_ip = post.ip_hash
                     post.delete()
-                    thread.post_count = F('post_count') - 1
-                    thread.save(update_fields=['post_count'])
+                    Thread.objects.filter(id=thread.id).update(
+                        post_count=Greatest(F('post_count') - 1, 0)
+                    )
                     log_staff_action(
                         staff_user=request.user,
                         action='delete_post',
@@ -385,8 +538,6 @@ def mod_delete_post(request, uri):
                         post_num=p_num,
                         ip_hash=p_ip
                     )
-        except (Post.DoesNotExist, ValueError):
-            continue
 
     if thread_deleted:
         return redirect('board:index', uri=board.uri)
@@ -394,7 +545,7 @@ def mod_delete_post(request, uri):
 
 
 @require_POST
-@user_passes_test(is_staff_check)
+@require_staff_permission('board.change_thread')
 def mod_toggle_thread(request, uri, thread_id, action):
     thread = get_object_or_404(Thread, id=thread_id, board__uri=uri)
 
@@ -418,16 +569,18 @@ def mod_toggle_thread(request, uri, thread_id, action):
             board=thread.board,
             details=f"{state_str} thread {thread.id}"
         )
+    else:
+        return HttpResponseBadRequest("Invalid thread moderation action.")
 
     return get_safe_redirect(request, reverse('board:thread', kwargs={'uri': uri, 'thread_id': thread.id}))
 
 
 @require_POST
-@user_passes_test(is_staff_check)
+@require_staff_permission('board.add_ban')
 def mod_ban_user(request, uri):
     board = get_object_or_404(Board, uri=uri)
     post_id = request.POST.get('post_id', '').strip()
-    reason = request.POST.get('reason', 'Rule violation').strip()
+    reason = (request.POST.get('reason', 'Rule violation').strip() or 'Rule violation')[:500]
     is_global = request.POST.get('is_global') == 'on'
     is_permanent = request.POST.get('is_permanent') == 'on'
 
@@ -435,8 +588,13 @@ def mod_ban_user(request, uri):
         raise Http404("Invalid post ID.")
     post = get_object_or_404(Post, id=post_id, board=board)
 
+    if not post.ip_hash:
+        messages.error(request, f"Cannot ban poster of No. {post.post_num}: no IP hash recorded.")
+        return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
     if is_permanent:
         expires = None
+        dur_str = "Permanent"
     else:
         try:
             duration_val = int(request.POST.get('duration_value', DEFAULT_BAN_DURATION_DAYS))
@@ -444,56 +602,89 @@ def mod_ban_user(request, uri):
             duration_val = DEFAULT_BAN_DURATION_DAYS
 
         unit = request.POST.get('duration_unit', 'days')
+        if unit not in ('hours', 'days', 'weeks'):
+            unit = 'days'
+
+        # Non-positive durations fall back to DEFAULT_BAN_DURATION_DAYS instead of
+        # silently creating an unlogged permanent ban.
         if duration_val <= 0:
-            expires = None
-        elif unit == 'hours':
-            expires = timezone.now() + timedelta(hours=duration_val)
+            duration_val = DEFAULT_BAN_DURATION_DAYS
+            unit = 'days'
+
+        max_delta = timedelta(days=MAX_BAN_DURATION_DAYS)
+        if unit == 'hours':
+            duration_val = min(duration_val, MAX_BAN_DURATION_DAYS * 24)
+            delta = min(timedelta(hours=duration_val), max_delta)
         elif unit == 'weeks':
-            expires = timezone.now() + timedelta(weeks=duration_val)
+            duration_val = min(duration_val, MAX_BAN_DURATION_DAYS // 7)
+            delta = min(timedelta(weeks=duration_val), max_delta)
         else:
-            expires = timezone.now() + timedelta(days=duration_val)
+            duration_val = min(duration_val, MAX_BAN_DURATION_DAYS)
+            delta = min(timedelta(days=duration_val), max_delta)
 
-    Ban.objects.create(
-        board=None if is_global else board,
-        ip_hash=post.ip_hash,
-        reason=reason or 'Rule violation',
-        expires_at=expires,
-        staff_user=request.user
-    )
+        expires = timezone.now() + delta
+        dur_str = f"{duration_val} {unit}"
 
-    scope_str = "Global" if is_global else f"/{board.uri}/"
-    dur_str = "Permanent" if is_permanent else f"{duration_val} {unit}"
-    log_staff_action(
-        staff_user=request.user,
-        action='ban_user',
-        board=board if not is_global else None,
-        details=f"Issued {dur_str} ban [{scope_str}]. Reason: '{reason}'",
-        post_num=post.post_num,
-        ip_hash=post.ip_hash
-    )
-
-    if post.file_hash and request.POST.get('ban_file_hash') == 'on':
-        BannedFile.objects.get_or_create(
-            file_hash=post.file_hash,
-            defaults={'reason': reason or 'Prohibited media', 'staff_user': request.user}
+    with transaction.atomic():
+        Ban.objects.create(
+            board=None if is_global else board,
+            ip_hash=post.ip_hash,
+            reason=reason,
+            expires_at=expires,
+            staff_user=request.user
         )
 
-    if request.POST.get('attach_ban_notice') == 'on':
-        notice_preset = request.POST.get('ban_notice_text', '(USER WAS BANNED FOR THIS POST)').strip()
-        post.mod_notice = notice_preset
-        post.save(update_fields=['mod_notice'])
+        scope_str = "Global" if is_global else f"/{board.uri}/"
+        log_staff_action(
+            staff_user=request.user,
+            action='ban_user',
+            board=board if not is_global else None,
+            details=f"Issued {dur_str} ban [{scope_str}]. Reason: '{reason}'",
+            post_num=post.post_num,
+            ip_hash=post.ip_hash
+        )
 
-    if request.POST.get('delete_after_ban') == 'on':
-        thread = post.thread
-        if post.is_op:
-            for reply in thread.posts.all():
-                delete_post_media(reply)
-            thread.delete()
-        else:
-            delete_post_media(post)
-            post.delete()
-            thread.post_count = F('post_count') - 1
-            thread.save(update_fields=['post_count'])
+        if post.file_hash and request.POST.get('ban_file_hash') == 'on' and request.user.has_perm('board.add_bannedfile'):
+            BannedFile.objects.get_or_create(
+                file_hash=post.file_hash,
+                defaults={'reason': reason[:255] or 'Prohibited media', 'staff_user': request.user}
+            )
+
+        if request.POST.get('attach_ban_notice') == 'on' and request.user.has_perm('board.change_post'):
+            notice_preset = request.POST.get('ban_notice_text', '(USER WAS BANNED FOR THIS POST)').strip()[:255]
+            post.mod_notice = notice_preset
+            post.save(update_fields=['mod_notice'])
+
+        if request.POST.get('delete_after_ban') == 'on' and request.user.has_perm('board.delete_post'):
+            thread = post.thread
+            p_num = post.post_num
+            p_ip = post.ip_hash
+            if post.is_op:
+                for reply in thread.posts.all():
+                    delete_post_media(reply)
+                thread.delete()
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_thread',
+                    board=board,
+                    details=f"Deleted thread (OP No. {p_num}) upon ban",
+                    post_num=p_num,
+                    ip_hash=p_ip
+                )
+            else:
+                delete_post_media(post)
+                post.delete()
+                Thread.objects.filter(id=thread.id).update(
+                    post_count=Greatest(F('post_count') - 1, 0)
+                )
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_post',
+                    board=board,
+                    details=f"Deleted reply No. {p_num} upon ban",
+                    post_num=p_num,
+                    ip_hash=p_ip
+                )
 
     return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
 
@@ -607,18 +798,9 @@ def board_index(request, uri, page=1):
                     ip=get_client_ip(request),
                     is_spoiler=form.cleaned_data.get('spoiler', False),
                     capcode=form.cleaned_data.get('capcode', 'none'),
+                    is_staff=is_staff,
                 )
-                response = redirect('board:thread', uri=uri, thread_id=post.thread.id)
-                if password:
-                    response.set_cookie(
-                        'post_password',
-                        password,
-                        max_age=365 * 24 * 3600,
-                        path='/',
-                        samesite='Lax',
-                        secure=not settings.DEBUG,  # httponly must stay False: JS reads it
-                    )
-                return response
+                return redirect('board:thread', uri=uri, thread_id=post.thread.id)
             except BannedException as e:
                 return render(request, 'board/banned.html', {
                     'board': board,
@@ -632,10 +814,13 @@ def board_index(request, uri, page=1):
                 ProxyBlockedException,
                 WordBlockedException,
                 ThreadFullException,
+                ThreadLockedException,
+                ThreadArchivedException,
                 ValidationError,
             ) as e:
                 msg = e.messages[0] if hasattr(e, 'messages') else str(e)
-                form.add_error('file' if 'size' in str(e).lower() or 'type' in str(e).lower() else None, msg)
+                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
+                form.add_error('file' if is_file_err else None, msg)
     else:
         form = PostForm(is_thread=True, user=request.user)
 
@@ -644,7 +829,7 @@ def board_index(request, uri, page=1):
     except (ValueError, TypeError):
         page_num = 1
 
-    if board.max_pages > 0 and page_num > board.max_pages:
+    if page_num < 1 or (board.max_pages > 0 and page_num > board.max_pages):
         raise Http404("Page does not exist.")
 
     thread_queryset = Thread.objects.filter(board=board, is_archived=False).order_by('-is_sticky', '-last_bumped')
@@ -655,7 +840,9 @@ def board_index(request, uri, page=1):
     except PageNotAnInteger:
         page_obj = paginator.page(1)
     except EmptyPage:
-        page_obj = paginator.page(paginator.num_pages if paginator.num_pages > 0 else 1)
+        if page_num > 1:
+            raise Http404("Page does not exist.")
+        page_obj = paginator.page(1)
 
     if board.max_pages > 0:
         total_allowed = min(paginator.num_pages, board.max_pages)
@@ -779,24 +966,17 @@ def thread_detail(request, uri, thread_id):
                     ip=get_client_ip(request),
                     is_spoiler=form.cleaned_data.get('spoiler', False),
                     capcode=form.cleaned_data.get('capcode', 'none'),
+                    is_staff=is_staff,
                 )
 
-                response = redirect(f"{request.path}#p{post.post_num}")
-                if password:
-                    response.set_cookie(
-                        'post_password',
-                        password,
-                        max_age=365 * 24 * 3600,
-                        path='/',
-                        samesite='Lax',
-                        secure=not settings.DEBUG,  # httponly must stay False: JS reads it
-                    )
-                return response
+                return redirect(f"{request.path}#p{post.post_num}")
             except BannedException as e:
                 return render(request, 'board/banned.html', {
                     'board': board,
                     'ban': e.ban,
                 }, status=403)
+            except (ThreadLockedException, ThreadArchivedException) as e:
+                return HttpResponseBadRequest(str(e))
             except (
                 CooldownException,
                 DuplicatePostException,
@@ -808,7 +988,8 @@ def thread_detail(request, uri, thread_id):
                 ValidationError,
             ) as e:
                 msg = e.messages[0] if hasattr(e, 'messages') else str(e)
-                form.add_error('file' if 'size' in str(e).lower() or 'type' in str(e).lower() else None, msg)
+                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
+                form.add_error('file' if is_file_err else None, msg)
     else:
         quote_num = request.GET.get('quote')
         initial_data = {}

@@ -4,18 +4,18 @@ document.addEventListener('DOMContentLoaded', () => {
     let dragOffsetX = 0;
     let dragOffsetY = 0;
 
-    function getCookie(name) {
-        const val = `; ${document.cookie}`;
-        const parts = val.split(`; ${name}=`);
-        if (parts.length === 2) return parts.pop().split(';').shift();
-        return '';
+    function getSavedPassword() {
+        try {
+            return localStorage.getItem('pyuchan_post_password') || '';
+        } catch (e) {
+            return '';
+        }
     }
 
     function createQuickReply() {
         if (qrBox) return qrBox;
 
         const isThreadView = !!document.getElementById('thread-replies');
-        const formAction = isThreadView ? '' : window.location.pathname;
 
         const box = document.createElement('div');
         box.id = 'qr-box';
@@ -26,7 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 <span class="qr-close" title="Close">&times;</span>
             </div>
             <div id="qr-body">
-                <form method="post" action="${formAction}" enctype="multipart/form-data">
+                <form method="post" action="" enctype="multipart/form-data">
                     <input type="hidden" name="csrfmiddlewaretoken" value="">
                     <input type="text" name="name" placeholder="Name">
                     <input type="text" name="email" placeholder="Email">
@@ -54,6 +54,19 @@ document.addEventListener('DOMContentLoaded', () => {
             </div>
         `;
 
+        const qrForm = box.querySelector('#qr-body form');
+        if (!isThreadView) {
+            qrForm.setAttribute('action', window.location.pathname);
+        }
+        qrForm.addEventListener('submit', () => {
+            try {
+                const pwInput = qrForm.querySelector('input[name="password"]');
+                if (pwInput && pwInput.value) {
+                    localStorage.setItem('pyuchan_post_password', pwInput.value);
+                }
+            } catch (e) {}
+        });
+
         const mainCsrf = document.querySelector('input[name="csrfmiddlewaretoken"]');
         if (mainCsrf) {
             box.querySelector('input[name="csrfmiddlewaretoken"]').value = mainCsrf.value;
@@ -65,14 +78,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (mainCapcode) {
             const capcodeClone = mainCapcode.cloneNode(true);
             capcodeClone.removeAttribute('id');
-            box.querySelector('#qr-body form').insertBefore(capcodeClone, box.querySelector('input[name="name"]'));
+            qrForm.insertBefore(capcodeClone, box.querySelector('input[name="name"]'));
         }
 
-        const savedPass = getCookie('post_password');
+        const savedPass = getSavedPassword();
         if (savedPass) {
-            try {
-                box.querySelector('input[name="password"]').value = decodeURIComponent(savedPass);
-            } catch (e) {}
+            box.querySelector('input[name="password"]').value = savedPass;
         }
 
         const mainCaptchaToken = document.querySelector('input[name="captcha_token"]');

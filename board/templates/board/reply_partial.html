@@ -15,13 +15,21 @@
 
             {% if item.post.tripcode %}<span class="post-tripcode">{{ item.post.tripcode }}</span>{% endif %}
             {{ item.post.created_at|post_date }}
-            <a href="?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
+            {% if is_index %}
+                <a href="{% url 'board:thread' board.uri item.post.thread_id %}?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
+            {% else %}
+                <a href="?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
+            {% endif %}
 
             {% if item.backlinks %}
                 <span class="post-backlinks">
                     {% for ref in item.backlinks %}
                         {% if ref.board_id == board.id %}
-                            <a href="#p{{ ref.post_num }}">&gt;&gt;{{ ref.post_num }}</a>
+                            {% if is_index %}
+                                <a href="{% url 'board:thread' board.uri ref.thread_id %}#p{{ ref.post_num }}">&gt;&gt;{{ ref.post_num }}</a>
+                            {% else %}
+                                <a href="#p{{ ref.post_num }}">&gt;&gt;{{ ref.post_num }}</a>
+                            {% endif %}
                         {% else %}
                             <a href="/{{ ref.board.uri }}/res/{{ ref.thread_id }}/#p{{ ref.post_num }}">&gt;&gt;&gt;/{{ ref.board.uri }}/{{ ref.post_num }}</a>
                         {% endif %}
@@ -29,10 +37,10 @@
                 </span>
             {% endif %}
 
-            {% if is_staff or user.is_staff %}
+            {% if user.is_staff and perms.board.add_ban or user.is_staff and perms.board.change_post %}
                 <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                    [<a href="javascript:void(0);" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Ban</a>]
-                    [<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Warn</a>]
+                    {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Ban</a>]{% endif %}
+                    {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Warn</a>]{% endif %}
                 </span>
             {% endif %}
         </div>

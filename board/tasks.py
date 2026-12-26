@@ -2,6 +2,7 @@ import io
 import json
 import os
 import subprocess
+import tempfile
 from django_huey import db_task
 from django.core.files.base import ContentFile
 from PIL import Image, ImageOps
@@ -18,31 +19,52 @@ from .models import Post
 # Protect worker memory from decompression floods
 Image.MAX_IMAGE_PIXELS = 64_000_000
 
+# Explicit container demuxers permitted per video extension (blocks playlist/concat/text demuxer confusion)
+_VIDEO_DEMUXER_BY_EXT = {
+    ".webm": "matroska,webm",
+    ".mp4": "mov,mp4,m4a,3gp,3g2,mj2",
+}
 
-def get_video_metadata(filepath: str) -> tuple[int, int]:
+
+def get_video_metadata(filepath: str, file_ext: str = "") -> tuple[int, int, float]:
+    ext = (file_ext or os.path.splitext(filepath)[1]).lower()
+    demuxer = _VIDEO_DEMUXER_BY_EXT.get(ext)
+    if not demuxer:
+        return 0, 0, 0.0
+
     cmd = [
         FFPROBE_PATH,
         "-v", "error",
         "-protocol_whitelist", "file",
+        "-f", demuxer,
         "-select_streams", "v:0",
-        "-show_entries", "stream=width,height",
+        "-show_entries", "stream=width,height:format=duration",
         "-of", "json",
         filepath,
     ]
     try:
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=True)
         info = json.loads(res.stdout)
-        stream = info["streams"][0]
-        return int(stream["width"]), int(stream["height"])
+        streams = info.get("streams") or []
+        if not streams:
+            return 0, 0, 0.0
+        stream = streams[0]
+        width = int(stream.get("width") or 0)
+        height = int(stream.get("height") or 0)
+        try:
+            duration = float((info.get("format") or {}).get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        return width, height, duration
     except Exception:
-        return 0, 0
+        return 0, 0, 0.0
 
 
 @db_task()
 def process_post_media_task(post_id: int):
     """
     Background worker task to generate thumbnails and calculate dimensions.
-    Enforces strict protocol sandboxing and subprocess timeouts.
+    Enforces strict demuxer pinning, protocol sandboxing, and subprocess timeouts.
     """
     try:
         post = Post.objects.get(id=post_id)
@@ -59,28 +81,51 @@ def process_post_media_task(post_id: int):
 
     try:
         if post.is_video:
-            width, height = get_video_metadata(filepath)
+            demuxer = _VIDEO_DEMUXER_BY_EXT.get(post.file_ext)
+            if not demuxer:
+                raise ValueError(f"Unsupported video extension: {post.file_ext}")
+
+            width, height, duration = get_video_metadata(filepath, post.file_ext)
+            if width <= 0 or height <= 0:
+                raise ValueError("Invalid or non-video stream.")
+
             post.image_width = width
             post.image_height = height
 
+            # Seek to 1s only if video is long enough; short loops (< 1.5s) capture frame 0
+            seek_pos = "00:00:01" if duration >= 1.5 else "00:00:00"
+
             thumb_filename = f"{post.file_hash[:16]}_thumb.webp"
-            thumb_rel_path = os.path.join("thumb", thumb_filename)
-            thumb_abs_path = os.path.join(post.image.storage.location, thumb_rel_path)
+            tmp_path = None
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".webp", delete=False) as tmp_f:
+                    tmp_path = tmp_f.name
 
-            os.makedirs(os.path.dirname(thumb_abs_path), exist_ok=True)
+                cmd = [
+                    FFMPEG_PATH,
+                    "-y",
+                    "-threads", "1",
+                    "-protocol_whitelist", "file",
+                    "-f", demuxer,
+                    "-ss", seek_pos,
+                    "-i", filepath,
+                    "-vframes", "1",
+                    "-vf", f"scale='min({MAX_THUMB_SIZE[0]},iw)':'min({MAX_THUMB_SIZE[1]},ih)':force_original_aspect_ratio=decrease",
+                    tmp_path,
+                ]
+                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True)
 
-            cmd = [
-                FFMPEG_PATH,
-                "-y",
-                "-protocol_whitelist", "file",
-                "-ss", "00:00:01",
-                "-i", filepath,
-                "-vframes", "1",
-                "-vf", f"scale='min({MAX_THUMB_SIZE[0]},iw)':'min({MAX_THUMB_SIZE[1]},ih)':force_original_aspect_ratio=decrease",
-                thumb_abs_path,
-            ]
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15, check=True)
-            post.thumbnail.name = thumb_rel_path
+                if not os.path.isfile(tmp_path) or os.path.getsize(tmp_path) == 0:
+                    raise RuntimeError("FFmpeg produced an empty thumbnail.")
+
+                with open(tmp_path, "rb") as tf:
+                    post.thumbnail.save(thumb_filename, ContentFile(tf.read()), save=False)
+            finally:
+                if tmp_path and os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
 
         elif post.is_image:
             with Image.open(filepath) as img:

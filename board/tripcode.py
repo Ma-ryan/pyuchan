@@ -1,8 +1,10 @@
 import base64
 import hashlib
 import hmac
+import os
 import re
 from django.conf import settings
+from .conf import TRIPCODE_SECRET
 
 # Python 3.13 removed the standard library crypt module (PEP 594)
 try:
@@ -44,14 +46,19 @@ def generate_classic_tripcode(password: str) -> str:
 
 def generate_secure_tripcode(secret: str) -> str:
     """
-    Generates a 12-character cryptographic secure tripcode salted
-    with the server's unique SECRET_KEY.
+    Generates a 12-character cryptographic secure tripcode salted with a
+    dedicated TRIPCODE_SECRET (or domain-separated SECRET_KEY fallback).
     """
     if not secret:
         return ""
 
-    server_salt = getattr(settings, 'SECRET_KEY', 'default-pyuchan-salt').encode('utf-8')
-    secret_bytes = secret.encode('utf-8', errors='ignore')
+    raw_salt = (
+        os.environ.get('DJANGO_TRIPCODE_SECRET')
+        or TRIPCODE_SECRET
+        or getattr(settings, 'SECRET_KEY', 'default-pyuchan-salt')
+    )
+    server_salt = raw_salt.encode('utf-8')
+    secret_bytes = b"trip:" + secret.encode('utf-8', errors='ignore')
 
     mac = hmac.new(server_salt, secret_bytes, hashlib.sha256).digest()
     b64 = base64.b64encode(mac).decode('ascii').replace('+', '.').replace('/', '_')

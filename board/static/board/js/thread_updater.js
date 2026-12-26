@@ -56,7 +56,18 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
 
-            if (data.is_locked) {
+            if (data.is_archived) {
+                if (timerInterval) {
+                    clearInterval(timerInterval);
+                    timerInterval = null;
+                }
+                if (autoCheckbox) autoCheckbox.checked = false;
+                if (timerSpan) timerSpan.textContent = '(Archived)';
+                const postBox = document.getElementById('post-box');
+                if (postBox) {
+                    postBox.innerHTML = '<div style="text-align: center; font-weight: bold; color: #af0a0f; margin: 1em auto; background: #eef2ff; border: 1px solid #b7c5d9; padding: 8px; max-width: 600px;">This thread is archived. You cannot post a reply anymore.</div>';
+                }
+            } else if (data.is_locked && data.can_reply === false) {
                 const notice = document.querySelector('.thread-locked-notice');
                 if (!notice) {
                     const postBox = document.getElementById('post-box');

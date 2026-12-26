@@ -1,0 +1,622 @@
+import io
+import os
+import tempfile
+from datetime import timedelta
+from unittest.mock import patch
+
+from django.contrib.admin.sites import AdminSite
+from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.contrib.contenttypes.models import ContentType
+from django.core.cache import cache, caches
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.db import transaction
+from django.test import Client, RequestFactory, TestCase, override_settings
+from django.urls import reverse
+from django.utils import timezone
+from PIL import Image
+
+from board.admin import PostAdmin, ReportAdmin, ThreadAdmin, move_thread_admin_action
+from board.captcha import generate_captcha_challenge
+from board.dnsbl import TOR_CACHE_KEY, is_tor_exit_node
+from board.forms import PostForm
+from board.models import AuditLog, Ban, Board, Post, Report, Thread, WordFilter
+from board.parser import parse_post_content
+from board.services import (
+    ThreadArchivedException,
+    ThreadLockedException,
+    WordBlockedException,
+    create_post,
+    delete_post_media,
+    hash_ip,
+    prepare_raw_upload,
+)
+from board.tasks import get_video_metadata, process_post_media_task
+from board.views import get_client_ip
+
+User = get_user_model()
+
+
+def _make_png_bytes(width=10, height=10) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), (20, 120, 200)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_jpeg_with_exif() -> bytes:
+    img = Image.new("RGB", (16, 16), (200, 50, 50))
+    exif = img.getexif()
+    exif[0x010F] = "SecretCameraMake"
+    exif[0x0110] = "SecretCameraModel"
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", exif=exif)
+    return buf.getvalue()
+
+
+class PyuchanSecurityAndBugTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        caches['security'].clear()
+        self.media_dir = tempfile.TemporaryDirectory()
+        self.override = override_settings(MEDIA_ROOT=self.media_dir.name)
+        self.override.enable()
+
+        self.board_a = Board.objects.create(uri="a", title="Anime")
+        self.board_b = Board.objects.create(uri="b", title="Random")
+        self.client = Client()
+        self.rf = RequestFactory()
+
+        self.superuser = User.objects.create_superuser("admin", "admin@example.com", "adminpass123")
+        self.readonly_staff = User.objects.create_user(
+            "auditor", "auditor@example.com", "staffpass123", is_staff=True
+        )
+        # Grant view-only permissions to readonly_staff
+        for model in (Post, Thread, Report, Ban):
+            ct = ContentType.objects.get_for_model(model)
+            perm = Permission.objects.get(content_type=ct, codename=f"view_{model._meta.model_name}")
+            self.readonly_staff.user_permissions.add(perm)
+
+    def tearDown(self):
+        self.override.disable()
+        self.media_dir.cleanup()
+        cache.clear()
+        caches['security'].clear()
+
+    def _create_thread_with_reply(self, board=None, ip="198.51.100.10", password="secret"):
+        board = board or self.board_a
+        op_file = SimpleUploadedFile("test.png", _make_png_bytes(), content_type="image/png")
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            op = create_post(
+                board_id=board.id,
+                content="Opening post content",
+                password=password,
+                file=op_file,
+                ip=ip,
+            )
+            # Bypass cooldown timestamp for test reply creation
+            Post.objects.filter(id=op.id).update(created_at=timezone.now() - timedelta(minutes=5))
+            reply = create_post(
+                board_id=board.id,
+                thread_id=op.thread.id,
+                content="Reply post content",
+                password=password,
+                ip=ip,
+            )
+        op.thread.refresh_from_db()
+        return op.thread, op, reply
+
+    # --- 1. Staff Permissions & Admin Action Hardening ---
+
+    def test_readonly_staff_blocked_from_frontend_mod_endpoints(self):
+        thread, op, _ = self._create_thread_with_reply()
+        self.client.force_login(self.readonly_staff)
+
+        endpoints = [
+            (reverse("board:mod_delete", args=[self.board_a.uri]), {"delete_post": [op.id]}),
+            (reverse("board:mod_ban", args=[self.board_a.uri]), {"post_id": op.id, "reason": "test"}),
+            (reverse("board:mod_notice", args=[self.board_a.uri]), {"post_id": op.id, "notice_text": "warn"}),
+            (reverse("board:mod_toggle_thread", args=[self.board_a.uri, thread.id, "lock"]), {}),
+            (reverse("board:mod_move_thread", args=[self.board_a.uri, thread.id]), {"target_board_uri": "b"}),
+        ]
+        for url, data in endpoints:
+            resp = self.client.post(url, data)
+            self.assertEqual(resp.status_code, 403, f"Expected 403 for {url}, got {resp.status_code}")
+
+    def test_readonly_staff_cannot_access_mutating_admin_actions(self):
+        site = AdminSite()
+        req = self.rf.get("/admin/")
+        req.user = self.readonly_staff
+
+        post_actions = PostAdmin(Post, site).get_actions(req)
+        self.assertNotIn("mass_ban_action", post_actions)
+        self.assertNotIn("delete_all_by_same_ip_hash", post_actions)
+        self.assertNotIn("ban_ip_hash_3_days", post_actions)
+
+        thread_actions = ThreadAdmin(Thread, site).get_actions(req)
+        self.assertNotIn("toggle_sticky", thread_actions)
+        self.assertNotIn("toggle_lock", thread_actions)
+        self.assertNotIn("move_thread_admin_action", thread_actions)
+
+        report_actions = ReportAdmin(Report, site).get_actions(req)
+        self.assertNotIn("clear_reports", report_actions)
+        self.assertNotIn("delete_reported_posts", report_actions)
+
+    def test_admin_move_thread_confirm_form_executes_move(self):
+        thread, _, _ = self._create_thread_with_reply(board=self.board_a)
+        self.client.force_login(self.superuser)
+        changelist_url = reverse("admin:board_thread_changelist")
+
+        # Step 1: render confirmation page
+        resp1 = self.client.post(changelist_url, {
+            "action": "move_thread_admin_action",
+            "_selected_action": [str(thread.id)],
+        })
+        self.assertEqual(resp1.status_code, 200)
+        self.assertContains(resp1, 'name="action" value="move_thread_admin_action"')
+
+        # Step 2: submit confirmation page
+        resp2 = self.client.post(changelist_url, {
+            "action": "move_thread_admin_action",
+            "_selected_action": [str(thread.id)],
+            "destination_board": str(self.board_b.id),
+            "apply": "1",
+        })
+        self.assertEqual(resp2.status_code, 302)
+        thread.refresh_from_db()
+        self.assertEqual(thread.board_id, self.board_b.id)
+
+    # --- 2. Security Headers & Media Sandboxing ---
+
+    def test_security_headers_and_media_sandboxing(self):
+        resp = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("Content-Security-Policy", resp)
+        self.assertEqual(resp["X-Content-Type-Options"], "nosniff")
+
+        # Create a PDF in MEDIA_ROOT and ensure DEBUG media middleware sandboxes it
+        pdf_dir = os.path.join(self.media_dir.name, "src")
+        os.makedirs(pdf_dir, exist_ok=True)
+        with open(os.path.join(pdf_dir, "sample.pdf"), "wb") as fh:
+            fh.write(b"%PDF-1.4\n%%EOF\n")
+
+        from board.middleware import SecurityHeadersMiddleware
+        from django.http import HttpResponse
+
+        mw = SecurityHeadersMiddleware(lambda r: HttpResponse(b"%PDF-1.4", content_type="application/pdf"))
+        req = self.rf.get("/media/src/sample.pdf")
+        media_resp = mw(req)
+        self.assertEqual(media_resp["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(media_resp["X-Frame-Options"], "DENY")
+        self.assertIn("sandbox", media_resp["Content-Security-Policy"])
+        self.assertIn("attachment", media_resp["Content-Disposition"])
+
+    # --- 3. Upload Magic-Byte Validation & EXIF Stripping ---
+
+    def test_upload_magic_byte_validation(self):
+        fake_mp4 = SimpleUploadedFile("clip.mp4", b"#EXTM3U\n#EXTINF:10,\nfile:///etc/passwd", content_type="video/mp4")
+        form = PostForm(data={"content": "hi"}, files={"file": fake_mp4}, is_thread=False)
+        self.assertFalse(form.is_valid())
+        self.assertIn("file", form.errors)
+
+        fake_pdf = SimpleUploadedFile("doc.pdf", b"<html><script>alert(1)</script></html>", content_type="application/pdf")
+        form2 = PostForm(data={"content": "hi"}, files={"file": fake_pdf}, is_thread=False)
+        self.assertFalse(form2.is_valid())
+        self.assertIn("file", form2.errors)
+
+        mismatched_img = SimpleUploadedFile("pic.jpg", _make_png_bytes(), content_type="image/jpeg")
+        form3 = PostForm(data={"content": "hi"}, files={"file": mismatched_img}, is_thread=False)
+        self.assertFalse(form3.is_valid())
+        self.assertIn("file", form3.errors)
+
+        valid_pdf = SimpleUploadedFile("ok.pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n", content_type="application/pdf")
+        form4 = PostForm(data={"content": "hi"}, files={"file": valid_pdf}, is_thread=False)
+        self.assertTrue(form4.is_valid(), form4.errors)
+
+    def test_exif_metadata_stripped_on_jpeg_upload(self):
+        raw_jpeg = _make_jpeg_with_exif()
+        self.assertIn(b"SecretCameraMake", raw_jpeg)
+
+        uploaded = SimpleUploadedFile("photo.jpg", raw_jpeg, content_type="image/jpeg")
+        clean_file, _, _, _ = prepare_raw_upload(uploaded)
+        cleaned_bytes = clean_file.read()
+        self.assertNotIn(b"SecretCameraMake", cleaned_bytes)
+        self.assertNotIn(b"SecretCameraModel", cleaned_bytes)
+
+    # --- 4. Trusted Proxy IP Extraction ---
+
+    def test_client_ip_ignores_spoofed_headers_unless_trusted(self):
+        req = self.rf.get("/", REMOTE_ADDR="203.0.113.5", HTTP_X_FORWARDED_FOR="1.2.3.4", HTTP_X_REAL_IP="5.6.7.8")
+        self.assertEqual(get_client_ip(req), "203.0.113.5")
+
+    @override_settings(TRUSTED_PROXIES=["127.0.0.1"], CLIENT_IP_HEADER="HTTP_X_FORWARDED_FOR")
+    def test_client_ip_walks_xff_right_to_left(self):
+        req = self.rf.get("/", REMOTE_ADDR="127.0.0.1", HTTP_X_FORWARDED_FOR="1.2.3.4, 198.51.100.77, 127.0.0.1")
+        self.assertEqual(get_client_ip(req), "198.51.100.77")
+
+    @override_settings(TRUSTED_PROXIES=["unix"], CLIENT_IP_HEADER="HTTP_X_REAL_IP")
+    def test_client_ip_supports_unix_socket_with_x_real_ip(self):
+        req = self.rf.get("/", REMOTE_ADDR="", HTTP_X_REAL_IP="2001:db8::1")
+        self.assertEqual(get_client_ip(req), "2001:db8::1")
+
+    # --- 5. Deletion Throttle & Cross-Board Scoping ---
+
+    def test_delete_cross_board_scoping_and_no_throttle_reset_on_other_success(self):
+        _, op_a, reply_a = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.20", password="pwA")
+        _, _, reply_b = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.21", password="pwB")
+
+        # Cross-board delete must fail
+        self.client.post(
+            reverse("board:delete_post", args=[self.board_a.uri]),
+            {"delete_post": [reply_b.id], "password": "pwB"},
+            REMOTE_ADDR="198.51.100.99",
+        )
+        self.assertTrue(Post.objects.filter(id=reply_b.id).exists())
+
+        # Overly long password rejected before hashing
+        resp_long = self.client.post(
+            reverse("board:delete_post", args=[self.board_a.uri]),
+            {"delete_post": [op_a.id], "password": "x" * 100},
+            REMOTE_ADDR="198.51.100.99",
+        )
+        self.assertEqual(resp_long.status_code, 400)
+
+        # Accumulate 4 wrong guesses against op_a
+        for _ in range(4):
+            self.client.post(
+                reverse("board:delete_post", args=[self.board_a.uri]),
+                {"delete_post": [op_a.id], "password": "wrong"},
+                REMOTE_ADDR="198.51.100.99",
+            )
+        self.assertEqual(caches['security'].get("del_fail:198.51.100.99"), 4)
+
+        # Valid deletion of own reply_a MUST NOT clear the failure counter
+        self.client.post(
+            reverse("board:delete_post", args=[self.board_a.uri]),
+            {"delete_post": [reply_a.id], "password": "pwA"},
+            REMOTE_ADDR="198.51.100.99",
+        )
+        self.assertFalse(Post.objects.filter(id=reply_a.id).exists())
+        self.assertEqual(caches['security'].get("del_fail:198.51.100.99"), 4)
+
+        # 5th wrong guess triggers lockout; 6th returns 400
+        self.client.post(
+            reverse("board:delete_post", args=[self.board_a.uri]),
+            {"delete_post": [op_a.id], "password": "wrong"},
+            REMOTE_ADDR="198.51.100.99",
+        )
+        resp_locked = self.client.post(
+            reverse("board:delete_post", args=[self.board_a.uri]),
+            {"delete_post": [op_a.id], "password": "wrong"},
+            REMOTE_ADDR="198.51.100.99",
+        )
+        self.assertEqual(resp_locked.status_code, 400)
+
+    def test_post_password_cookie_not_set_by_server(self):
+        text, token = generate_captcha_challenge()
+        png = SimpleUploadedFile("ok.png", _make_png_bytes(), content_type="image/png")
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            resp = self.client.post(
+                reverse("board:index", args=[self.board_a.uri]),
+                {
+                    "content": "Testing no password cookie",
+                    "password": "mysecretpassword",
+                    "captcha_token": token,
+                    "captcha": text,
+                    "file": png,
+                },
+                REMOTE_ADDR="198.51.100.33",
+            )
+        self.assertEqual(resp.status_code, 302)
+        self.assertNotIn("post_password", resp.cookies)
+
+    # --- 6. Report Scoping & Strict Quota ---
+
+    def test_report_board_scoping_and_strict_batch_cap(self):
+        _, op_b, _ = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.40")
+        # Reporting board_b's post via board_a must fail
+        self.client.post(
+            reverse("board:report_post", args=[self.board_a.uri]),
+            {"delete_post": [op_b.id], "report_reason": "spam"},
+            REMOTE_ADDR="198.51.100.50",
+        )
+        self.assertEqual(Report.objects.count(), 0)
+
+        # Pre-seed 9 used reports and send batch of 5 posts on board_a -> only 1 should succeed
+        thread, _, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.41")
+        extra_posts = [
+            Post.objects.create(
+                board=self.board_a,
+                thread=thread,
+                post_num=100 + i,
+                content=f"msg {i}",
+                ip_hash="abc",
+            )
+            for i in range(5)
+        ]
+        caches['security'].set("report_limit:198.51.100.50", 9, timeout=600)
+        self.client.post(
+            reverse("board:report_post", args=[self.board_a.uri]),
+            {"delete_post": [p.id for p in extra_posts], "report_reason": "spam"},
+            REMOTE_ADDR="198.51.100.50",
+        )
+        self.assertEqual(Report.objects.count(), 1)
+
+    # --- 7. CAPTCHA Endpoint Hardening ---
+
+    def test_captcha_endpoint_rejects_invalid_and_caches_png(self):
+        self.assertEqual(self.client.get(reverse("board:captcha_image")).status_code, 400)
+        self.assertEqual(self.client.get(f"{reverse('board:captcha_image')}?token=nonexistent").status_code, 404)
+
+        resp_json = self.client.get(f"{reverse('board:captcha_image')}?json=1")
+        self.assertEqual(resp_json.status_code, 200)
+        img_url = resp_json.json()["img_url"]
+
+        r1 = self.client.get(img_url)
+        r2 = self.client.get(img_url)
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r1.content, r2.content)  # Deterministic cached PNG
+
+        # Rate limit enforcement returns 429 once limit is exceeded
+        caches['security'].set("captcha_rl:127.0.0.1", 1000, timeout=60)
+        r_limited = self.client.get(f"{reverse('board:captcha_image')}?json=1", REMOTE_ADDR="127.0.0.1")
+        self.assertEqual(r_limited.status_code, 429)
+
+    # --- 8. create_post TOCTOU, WordFilter & Cross-Board Mentions ---
+
+    def test_create_post_enforces_lock_and_archive_inside_transaction(self):
+        thread, _, _ = self._create_thread_with_reply()
+        thread.is_locked = True
+        thread.save(update_fields=["is_locked"])
+
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(ThreadLockedException):
+                create_post(board_id=self.board_a.id, thread_id=thread.id, content="locked reply", is_staff=False)
+
+            staff_reply = create_post(
+                board_id=self.board_a.id, thread_id=thread.id, content="staff reply", is_staff=True
+            )
+            self.assertIsNotNone(staff_reply.id)
+
+            thread.is_archived = True
+            thread.save(update_fields=["is_archived"])
+            with self.assertRaises(ThreadArchivedException):
+                create_post(board_id=self.board_a.id, thread_id=thread.id, content="archived reply", is_staff=True)
+
+    def test_wordfilter_backslash_safety_tripcode_preservation_and_multiple_bans(self):
+        WordFilter.objects.create(pattern="foo", replacement=r"\1\g<bad>", match_type="exact", action="replace")
+        WordFilter.objects.create(pattern="bannedword", match_type="exact", action="ban", reason="bad")
+
+        thread, _, _ = self._create_thread_with_reply()
+
+        # Backslash in exact replacement does not crash; tripcode secret 'foo' is not mutated
+        with patch("board.services.check_ip_reputation"):
+            post = create_post(
+                board_id=self.board_a.id,
+                thread_id=thread.id,
+                name="Alice#foo",
+                content="hello foo world",
+            )
+        self.assertIn(r"\1\g<bad>", post.content)
+        self.assertTrue(post.tripcode.startswith("!"))
+
+        # Two historical expired global bans must not trigger MultipleObjectsReturned and must create a new active ban
+        ip = "198.51.100.70"
+        ip_h = hash_ip(ip)
+        past = timezone.now() - timedelta(days=1)
+        Ban.objects.create(ip_hash=ip_h, board=None, reason="old 1", expires_at=past)
+        Ban.objects.create(ip_hash=ip_h, board=None, reason="old 2", expires_at=past)
+
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(WordBlockedException):
+                create_post(board_id=self.board_a.id, thread_id=thread.id, content="say bannedword", ip=ip)
+
+        active_bans = Ban.objects.filter(ip_hash=ip_h, board__isnull=True, expires_at__gt=timezone.now())
+        self.assertEqual(active_bans.count(), 1)
+
+    def test_cross_board_mentions_case_insensitive_and_deduplicated(self):
+        _, op_b, _ = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.61")
+        thread_a, _, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.62")
+
+        content = " ".join([f">>>/{self.board_b.uri.upper()}/{op_b.post_num}"] * 20)
+        with patch("board.services.check_ip_reputation"):
+            p = create_post(board_id=self.board_a.id, thread_id=thread_a.id, content=content)
+
+        self.assertEqual(p.mentions.filter(id=op_b.id).count(), 1)
+
+    # --- 9. Mod Ban Edge Cases, Report Double Decrement & Rollback Media Safety ---
+
+    def test_mod_ban_edge_cases_and_invalid_toggle_action(self):
+        thread, op, _ = self._create_thread_with_reply()
+        self.client.force_login(self.superuser)
+
+        # Invalid toggle action -> 400
+        resp_bad = self.client.post(reverse("board:mod_toggle_thread", args=[self.board_a.uri, thread.id, "bogus"]))
+        self.assertEqual(resp_bad.status_code, 400)
+
+        # duration_value <= 0 without is_permanent must NOT create a permanent ban
+        resp_zero = self.client.post(
+            reverse("board:mod_ban", args=[self.board_a.uri]),
+            {"post_id": op.id, "duration_value": "0", "duration_unit": "days", "reason": "zero test"},
+        )
+        self.assertEqual(resp_zero.status_code, 302)
+        ban = Ban.objects.filter(reason="zero test").first()
+        self.assertIsNotNone(ban)
+        self.assertIsNotNone(ban.expires_at)
+
+        # Huge duration_value must not OverflowError
+        resp_huge = self.client.post(
+            reverse("board:mod_ban", args=[self.board_a.uri]),
+            {"post_id": op.id, "duration_value": "9999999999", "duration_unit": "weeks", "reason": "huge test"},
+        )
+        self.assertEqual(resp_huge.status_code, 302)
+        self.assertTrue(Ban.objects.filter(reason="huge test").exists())
+
+    def test_delete_reported_posts_deduplicates_post_count_decrement(self):
+        thread, _, reply = self._create_thread_with_reply()
+        self.assertEqual(thread.post_count, 2)
+        Report.objects.create(post=reply, board=self.board_a, ip_hash="h1", reason="r1")
+        Report.objects.create(post=reply, board=self.board_a, ip_hash="h2", reason="r2")
+
+        site = AdminSite()
+        ra = ReportAdmin(Report, site)
+        req = self.rf.post("/admin/")
+        req.user = self.superuser
+        with patch.object(ra, "message_user"):
+            ra.delete_reported_posts(req, Report.objects.all())
+
+        thread.refresh_from_db()
+        self.assertEqual(thread.post_count, 1)
+        self.assertTrue(AuditLog.objects.filter(action="delete_post").exists())
+
+    def test_delete_post_media_preserves_file_on_transaction_rollback(self):
+        _, op, _ = self._create_thread_with_reply()
+        img_path = op.image.path
+        self.assertTrue(os.path.isfile(img_path))
+
+        try:
+            with transaction.atomic():
+                delete_post_media(op)
+                raise RuntimeError("force rollback")
+        except RuntimeError:
+            pass
+
+        self.assertTrue(os.path.isfile(img_path))
+
+    # --- 10. Parser, Catalog, Index, Thread Updates, DNSBL, Migration & Tasks ---
+
+    def test_parser_multiline_spoiler_with_greentext_and_mismatched_tags(self):
+        rendered = parse_post_content("[spoiler]line1\n>line2[/spoiler] outside", board_uri="a")
+        self.assertEqual(
+            rendered,
+            '<span class="spoiler">line1</span><br><span class="spoiler">&gt;line2</span> outside',
+        )
+        mismatched = parse_post_content("[s]text[/spoiler]", board_uri="a")
+        self.assertNotIn('<span class="spoiler">', mismatched)
+
+    def test_catalog_respects_spoiler_and_index_reply_links_point_to_thread(self):
+        op_file = SimpleUploadedFile("spoil.png", _make_png_bytes(), content_type="image/png")
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            op = create_post(
+                board_id=self.board_a.id,
+                content="Spoiler OP",
+                file=op_file,
+                is_spoiler=True,
+                ip="198.51.100.80",
+            )
+            Post.objects.filter(id=op.id).update(created_at=timezone.now() - timedelta(minutes=5))
+            reply = create_post(
+                board_id=self.board_a.id,
+                thread_id=op.thread.id,
+                content=f">>{op.post_num} reply",
+                ip="198.51.100.80",
+            )
+
+        cat_resp = self.client.get(reverse("board:catalog", args=[self.board_a.uri]))
+        self.assertEqual(cat_resp.status_code, 200)
+        self.assertContains(cat_resp, "spoiler.png")
+        self.assertNotContains(cat_resp, op.image.url)
+
+        idx_resp = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertEqual(idx_resp.status_code, 200)
+        expected_reply_href = f"/{self.board_a.uri}/res/{op.thread.id}/?quote={reply.post_num}#post-box"
+        self.assertContains(idx_resp, expected_reply_href)
+
+        # Out-of-range page returns 404
+        resp_404 = self.client.get(reverse("board:index_paginated", args=[self.board_a.uri, 5]))
+        self.assertEqual(resp_404.status_code, 404)
+
+    def test_thread_updates_excludes_op_and_reports_can_reply(self):
+        thread, op, reply = self._create_thread_with_reply()
+        thread.is_locked = True
+        thread.save(update_fields=["is_locked"])
+
+        url = f"{reverse('board:thread_updates', args=[self.board_a.uri, thread.id])}?after=0"
+        anon_data = self.client.get(url).json()
+        self.assertEqual(anon_data["count"], 1)  # Only reply, NOT OP
+        self.assertNotIn(f'id="p{op.post_num}"', anon_data["html"])
+        self.assertIn(f'id="p{reply.post_num}"', anon_data["html"])
+        self.assertFalse(anon_data["can_reply"])
+        self.assertFalse(anon_data["is_archived"])
+
+        self.client.force_login(self.superuser)
+        staff_data = self.client.get(url).json()
+        self.assertTrue(staff_data["can_reply"])
+
+    def test_dnsbl_ipv6_tor_cache_and_migration_uri_validation(self):
+        # Use a public IPv6 address (2001:db8::/32 is documentation/private)
+        caches['security'].set(TOR_CACHE_KEY, {"2606:4700:4700::1111"}, timeout=60)
+        self.assertTrue(is_tor_exit_node("2606:4700:4700:0000:0000:0000:0000:1111"))
+
+        with self.assertRaises(CommandError):
+            call_command("migrate_from_wakarimasen", "--board-uri", "a`; DROP TABLE x;--")
+
+    def test_archive_zero_post_count_and_admin_quick_ban_with_expired_bans(self):
+        thread, op, _ = self._create_thread_with_reply(ip="198.51.100.85")
+        thread.is_archived = True
+        thread.archived_at = timezone.now()
+        thread.post_count = 0
+        thread.save(update_fields=["is_archived", "archived_at", "post_count"])
+
+        arch_resp = self.client.get(reverse("board:archive", args=[self.board_a.uri]))
+        self.assertEqual(arch_resp.status_code, 200)
+        self.assertNotContains(arch_resp, ">-1<")
+
+        # Multiple expired global bans must not break PostAdmin.ban_ip_hash_3_days
+        past = timezone.now() - timedelta(days=2)
+        Ban.objects.create(ip_hash=op.ip_hash, board=None, reason="expired1", expires_at=past)
+        Ban.objects.create(ip_hash=op.ip_hash, board=None, reason="expired2", expires_at=past)
+        site = AdminSite()
+        pa = PostAdmin(Post, site)
+        req = self.rf.post("/admin/")
+        req.user = self.superuser
+        with patch.object(pa, "message_user"):
+            pa.ban_ip_hash_3_days(req, Post.objects.filter(id=op.id))
+        self.assertEqual(
+            Ban.objects.filter(ip_hash=op.ip_hash, board__isnull=True, expires_at__gt=timezone.now()).count(),
+            1,
+        )
+        self.assertTrue(AuditLog.objects.filter(action="ban_user", target_ip_hash=op.ip_hash).exists())
+
+    def test_ffmpeg_pins_demuxer_and_handles_short_videos(self):
+        fake_proc = type("Proc", (), {"stdout": '{"streams": [{"width": 320, "height": 240}], "format": {"duration": "0.5"}}'})()
+        with patch("board.tasks.subprocess.run", return_value=fake_proc) as mock_run:
+            w, h, dur = get_video_metadata("/tmp/clip.webm", ".webm")
+            self.assertEqual((w, h, dur), (320, 240, 0.5))
+            called_cmd = mock_run.call_args[0][0]
+            self.assertIn("-f", called_cmd)
+            self.assertIn("matroska,webm", called_cmd)
+
+        # Verify process_post_media_task uses 00:00:00 seek and -threads 1 for short videos
+        thread, _, _ = self._create_thread_with_reply(ip="198.51.100.88")
+        vid_file = SimpleUploadedFile("short.webm", b"\x1a\x45\xdf\xa3" + b"\x00" * 32, content_type="video/webm")
+        vid_post = Post.objects.create(
+            board=self.board_a,
+            thread=thread,
+            post_num=500,
+            content="vid",
+            ip_hash="vhash",
+            image=vid_file,
+            file_name="short.webm",
+            file_hash="a" * 64,
+        )
+
+        def fake_ffmpeg(cmd, **kwargs):
+            # Write dummy webp bytes to the temp output path (last arg)
+            with open(cmd[-1], "wb") as out:
+                out.write(_make_png_bytes())
+            return fake_proc
+
+        with patch("board.tasks.get_video_metadata", return_value=(320, 240, 0.5)), \
+             patch("board.tasks.subprocess.run", side_effect=fake_ffmpeg) as mock_ffmpeg:
+            process_post_media_task.call_local(vid_post.id)
+
+        ffmpeg_cmd = mock_ffmpeg.call_args[0][0]
+        self.assertIn("-f", ffmpeg_cmd)
+        self.assertIn("matroska,webm", ffmpeg_cmd)
+        self.assertIn("-threads", ffmpeg_cmd)
+        self.assertIn("00:00:00", ffmpeg_cmd)
+        vid_post.refresh_from_db()
+        self.assertTrue(bool(vid_post.thumbnail))
+        self.assertEqual((vid_post.image_width, vid_post.image_height), (320, 240))

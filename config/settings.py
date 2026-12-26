@@ -21,6 +21,9 @@ DEBUG = os.environ.get('DJANGO_DEBUG', 'False').lower() in ('true', '1', 'yes')
 
 ALLOWED_HOSTS = [h.strip() for h in os.environ.get('DJANGO_ALLOWED_HOSTS', '127.0.0.1,localhost').split(',') if h.strip()]
 
+_CSRF_ORIGINS_ENV = os.environ.get('DJANGO_CSRF_TRUSTED_ORIGINS', '')
+CSRF_TRUSTED_ORIGINS = [o.strip() for o in _CSRF_ORIGINS_ENV.split(',') if o.strip()]
+
 # Application definition
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -39,6 +42,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'board.middleware.SecurityHeadersMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'board.middleware.UserTimezoneMiddleware',
@@ -151,13 +155,28 @@ if _CACHE_REDIS_URL:
         'default': {
             'BACKEND': 'django.core.cache.backends.redis.RedisCache',
             'LOCATION': _CACHE_REDIS_URL,
-        }
+            'KEY_PREFIX': 'pyuchan',
+        },
+        # Isolated alias for rate limits, lockouts, and Tor/DNSBL caches so
+        # CAPTCHA churn cannot evict security state.
+        'security': {
+            'BACKEND': 'django.core.cache.backends.redis.RedisCache',
+            'LOCATION': _CACHE_REDIS_URL,
+            'KEY_PREFIX': 'pyuchan_sec',
+        },
     }
 else:
     CACHES = {
         'default': {
             'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
-        }
+            'LOCATION': 'pyuchan-default',
+            'OPTIONS': {'MAX_ENTRIES': 10000},
+        },
+        'security': {
+            'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
+            'LOCATION': 'pyuchan-security',
+            'OPTIONS': {'MAX_ENTRIES': 10000},
+        },
     }
 
 # Huey settings

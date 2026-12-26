@@ -42,8 +42,9 @@
             <div class="catalog-thumb">
                 <a href="{% url 'board:thread' board.uri item.thread.id %}">
                     {% if item.op.image %}
-                        <img src="{% if item.op.thumbnail %}{{ item.op.thumbnail.url }}{% else %}{{ item.op.image.url }}{% endif %}"
-                             title="Thread No. {{ item.op.post_num }}">
+                        <img src="{{ item.op.thumbnail_url }}"
+                             title="Thread No. {{ item.op.post_num }}"
+                             {% if item.op.is_non_image %}class="file-icon"{% endif %}>
                     {% else %}
                         <span style="color: #888;">[No Media]</span>
                     {% endif %}

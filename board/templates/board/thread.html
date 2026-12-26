@@ -13,7 +13,7 @@
     <div class="board-title">/{{ board.uri }}/ - {{ board.title }}</div>
 </div>
 
-{% if user.is_staff %}
+{% if user.is_staff and perms.board.change_thread %}
     <!-- Staff Management Toolbar -->
     <div class="mod-bar" style="background: #eef2ff; border: 1px solid #99a; padding: 4px 8px; margin: 0 auto 10px auto; width: fit-content; font-size: 9pt;">
         <strong>[Staff Controls]</strong>
@@ -125,7 +125,7 @@
                         <td>
                             {{ form.file }}
                             <label style="font-size: 8.5pt; margin-left: 6px; user-select: none;">
-                                <input type="checkbox" name="spoiler"> Spoiler
+                                {{ form.spoiler }} Spoiler
                             </label>
                             {% if form.file.errors %}
                                 <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.file.errors.0 }}</div>
@@ -177,6 +177,7 @@
 
     <div class="thread" id="t{{ thread.id }}">
         <!-- Opening Post (OP) -->
+        {% if posts %}
         {% with op_item=posts.0 %}
         <div class="op" id="p{{ op_item.post.post_num }}">
             {% if op_item.post.image %}
@@ -244,10 +245,10 @@
                     </span>
                 {% endif %}
 
-                {% if user.is_staff %}
+                {% if user.is_staff and perms.board.add_ban or user.is_staff and perms.board.change_post %}
                     <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                        [<a href="javascript:void(0);" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Ban</a>]
-                        [<a href="javascript:void(0);" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Warn</a>]
+                        {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Ban</a>]{% endif %}
+                        {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Warn</a>]{% endif %}
                     </span>
                 {% endif %}
             </div>
@@ -260,6 +261,7 @@
             </div>
         </div>
         {% endwith %}
+        {% endif %}
 
         <!-- Replies Container -->
         <div id="thread-replies">
@@ -296,7 +298,7 @@
                             Delete Post [<label><input type="checkbox" name="file_only"> File</label>]
                             Password <input type="password" name="password" size="8" id="del-password">
                             <input type="submit" value="Delete">
-                            {% if user.is_staff %}
+                            {% if user.is_staff and perms.board.delete_post %}
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
                             <label style="margin-left: 8px;">Style:
@@ -328,7 +330,7 @@
     [<a href="#">Top</a>]
 </div>
 
-{% if user.is_staff %}
+{% if user.is_staff and perms.board.add_ban %}
 <!-- Mod Ban Dialog -->
 <dialog id="banModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
     <form method="post" action="{% url 'board:mod_ban' board.uri %}">
@@ -386,18 +388,24 @@
 
 <script>
     document.addEventListener('DOMContentLoaded', () => {
-        const savedPass = document.cookie
-            .split('; ')
-            .find(row => row.startsWith('post_password='))
-            ?.split('=')[1];
-
-        if (savedPass) {
-            const decoded = decodeURIComponent(savedPass);
-            const delInput = document.getElementById('del-password');
-            const postPassInput = document.querySelector('.post-form input[type="password"]');
-            if (delInput && !delInput.value) delInput.value = decoded;
-            if (postPassInput && !postPassInput.value) postPassInput.value = decoded;
-        }
+        try {
+            const savedPass = localStorage.getItem('pyuchan_post_password');
+            if (savedPass) {
+                const delInput = document.getElementById('del-password');
+                const postPassInput = document.querySelector('.post-form input[type="password"]');
+                if (delInput && !delInput.value) delInput.value = savedPass;
+                if (postPassInput && !postPassInput.value) postPassInput.value = savedPass;
+            }
+            const postForm = document.querySelector('.post-form');
+            if (postForm) {
+                postForm.addEventListener('submit', () => {
+                    const pwInput = postForm.querySelector('input[name="password"]');
+                    if (pwInput && pwInput.value) {
+                        localStorage.setItem('pyuchan_post_password', pwInput.value);
+                    }
+                });
+            }
+        } catch (e) {}
     });
 </script>
 {% endblock %}

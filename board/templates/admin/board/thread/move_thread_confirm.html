@@ -7,17 +7,24 @@
     <p>Select the target board to transfer the selected thread(s) and their replies to:</p>
 
     <div style="margin-bottom: 15px;">
-        {{ form.as_p }}
+        <label for="{{ form.destination_board.id_for_label }}"><strong>{{ form.destination_board.label }}:</strong></label>
+        {{ form.destination_board }}
+        {% if form.destination_board.errors %}
+            <div style="color: #ba2121;">{{ form.destination_board.errors }}</div>
+        {% endif %}
     </div>
 
     <h3>Threads to move:</h3>
     <ul>
         {% for thread in threads %}
             <li>Thread ID: <strong>{{ thread.id }}</strong> (Currently on /{{ thread.board.uri }}/ - {{ thread.post_count }} posts)</li>
+            <input type="hidden" name="_selected_action" value="{{ thread.pk }}" />
         {% endfor %}
     </ul>
 
-    <input type="submit" name="apply" value="Execute Move" style="background: #ba2121; color: #fff; padding: 6px 12px; border: none; cursor: pointer;" />
+    <input type="hidden" name="action" value="move_thread_admin_action" />
+    <input type="hidden" name="apply" value="1" />
+    <input type="submit" value="Execute Move" style="background: #ba2121; color: #fff; padding: 6px 12px; border: none; cursor: pointer;" />
     <a href="{% url 'admin:board_thread_changelist' %}" style="margin-left: 10px;">Cancel</a>
 </form>
 {% endblock %}

@@ -82,9 +82,19 @@ def parse_post_content(
 
     escaped_text = html.escape(raw_content)
 
-    # 1. Spoilers: [spoiler]...[/spoiler] or [s]...[/s]
-    spoiler_pattern = re.compile(r'\[(?:spoiler|s)\](.*?)\[/(?:spoiler|s)\]', re.IGNORECASE | re.DOTALL)
-    escaped_text = spoiler_pattern.sub(r'<span class="spoiler">\1</span>', escaped_text)
+    # 1. Spoilers: [spoiler]...[/spoiler] or [s]...[/s] (matching open/close tags).
+    # Wrap each line individually so multi-line spoilers never produce misnested
+    # <span> tags when combined with line-level greentext formatting below.
+    spoiler_pattern = re.compile(r'\[(spoiler|s)\](.*?)\[/\1\]', re.IGNORECASE | re.DOTALL)
+
+    def replace_spoiler(match):
+        inner = match.group(2)
+        parts = inner.splitlines()
+        if not parts:
+            return '<span class="spoiler"></span>'
+        return "\n".join(f'<span class="spoiler">{part}</span>' for part in parts)
+
+    escaped_text = spoiler_pattern.sub(replace_spoiler, escaped_text)
 
     # 2. Cross-board quotes: >>>/b/123 or >>>/b/
     def replace_cross_board(match):

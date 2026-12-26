@@ -91,10 +91,21 @@ document.addEventListener('DOMContentLoaded', () => {
         };
         link.addEventListener('mouseleave', onMouseLeave, { once: true });
 
-        const localTarget = document.getElementById('p' + postNum);
-        if (localTarget) {
-            renderPopup(localTarget, link);
-            return;
+        const isSamePage = !targetUrl || (() => {
+            try {
+                const resolved = new URL(targetUrl, window.location.origin);
+                return resolved.origin === window.location.origin && resolved.pathname === window.location.pathname;
+            } catch (err) {
+                return false;
+            }
+        })();
+
+        if (isSamePage) {
+            const localTarget = document.getElementById('p' + postNum);
+            if (localTarget) {
+                renderPopup(localTarget, link);
+                return;
+            }
         }
 
         if (targetUrl) {

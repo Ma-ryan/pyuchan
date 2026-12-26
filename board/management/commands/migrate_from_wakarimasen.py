@@ -1,3 +1,4 @@
+import getpass
 import hashlib
 import html
 import os
@@ -8,7 +9,7 @@ from datetime import datetime, timezone as dt_timezone
 from pathlib import Path
 
 from django.conf import settings
-from django.core.management.base import BaseCommand
+from django.core.management.base import BaseCommand, CommandError
 from django.db import transaction
 from django.utils import timezone
 from django.contrib.auth.hashers import make_password
@@ -82,8 +83,8 @@ class Command(BaseCommand):
         parser.add_argument('--board-uri', required=True, help="Target board table / URI (e.g. 'a', 'c', 'touhou')")
         parser.add_argument('--board-title', default=None, help="Board title")
         parser.add_argument('--mysql-db', default='waka_desu', help="MySQL database name")
-        parser.add_argument('--mysql-user', default='pyuchan', help="MySQL user")
-        parser.add_argument('--mysql-pass', default='pyuchanpass', help="MySQL password")
+        parser.add_argument('--mysql-user', default=None, help="MySQL user (or MYSQL_USER env var)")
+        parser.add_argument('--mysql-pass', default=None, help="MySQL password (prefer MYSQL_PASS env var or prompt)")
         parser.add_argument('--legacy-board-dir', required=False, default=None, help="Path to media directory")
         parser.add_argument('--clean', action='store_true', help="Delete existing board before importing")
 
@@ -93,10 +94,15 @@ class Command(BaseCommand):
             return
 
         uri = options['board_uri'].strip().lower()
+        if not re.fullmatch(r'[a-z0-9_-]{1,8}', uri):
+            raise CommandError("Invalid --board-uri: must be 1-8 characters matching [a-z0-9_-].")
+
         title = options['board_title'] or f"/{uri}/"
         db_name = options['mysql_db']
-        db_user = options['mysql_user']
-        db_pass = options['mysql_pass']
+        db_user = options['mysql_user'] or os.environ.get('MYSQL_USER') or 'pyuchan'
+        db_pass = options['mysql_pass'] if options['mysql_pass'] is not None else os.environ.get('MYSQL_PASS')
+        if db_pass is None:
+            db_pass = getpass.getpass("MySQL password: ")
         clean_first = options['clean']
 
         legacy_dir = Path(options['legacy_board_dir']).resolve() if options['legacy_board_dir'] else None
@@ -202,7 +208,7 @@ class Command(BaseCommand):
                 cross_mentions = re.findall(r"(?<!>)>>>/([a-zA-Z0-9_-]+)/(?:>>)?(\d{1,9})(?!\d)", p.content)
                 for target_uri, target_pnum in cross_mentions:
                     target_post = Post.objects.filter(
-                        board__uri=target_uri,
+                        board__uri=target_uri.lower(),
                         post_num=int(target_pnum),
                     ).first()
                     if target_post:

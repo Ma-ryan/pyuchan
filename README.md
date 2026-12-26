@@ -169,6 +169,14 @@ import os
 # Generate a high-entropy key: openssl rand -hex 32
 SECRET_KEY = "REPLACE_WITH_HIGH_ENTROPY_PRODUCTION_SECRET_KEY"
 
+# Dedicated secrets so rotating SECRET_KEY does not invalidate bans or tripcodes
+IP_HASH_SECRET = "REPLACE_WITH_DEDICATED_IP_HASH_SECRET"
+TRIPCODE_SECRET = "REPLACE_WITH_DEDICATED_TRIPCODE_SECRET"
+
+# Reverse proxy IP forwarding (required when running behind Nginx on a Unix socket)
+TRUSTED_PROXIES = ["unix", "127.0.0.1", "::1"]
+CLIENT_IP_HEADER = "HTTP_X_REAL_IP"
+
 # Board Configuration Overrides
 DEFAULT_ANONYMOUS_NAME = "Anonymous"
 THREADS_PER_PAGE = 15
@@ -293,28 +301,53 @@ sudo systemctl enable --now pyuchan-web pyuchan-huey
 Create the Nginx server block at `/etc/nginx/sites-available/pyuchan`:
 
 ```nginx
+# Redirect plain HTTP to HTTPS (required because SECURE_SSL_REDIRECT=True in production)
 server {
     listen 80;
     server_name example.com www.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name example.com www.example.com;
     client_max_body_size 25M;
+
+    ssl_certificate     /etc/letsencrypt/live/example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.com/privkey.pem;
 
     # Static assets directly served by Nginx
     location /static/ {
         alias /opt/pyuchan/staticfiles/;
         expires 30d;
-        add_header Cache-Control "public, max-age=2592000, immutable";
+        add_header Cache-Control "public, max-age=2592000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
     }
 
-    # Uploaded files directly served by Nginx
+    # Uploaded files directly served by Nginx (sandboxed to block active content;
+    # for strongest isolation, serve /media/ from a separate cookie-less domain)
     location /media/ {
         alias /opt/pyuchan/media/;
         expires 7d;
-        add_header Cache-Control "public, max-age=604800";
+        add_header Cache-Control "public, max-age=604800" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header X-Frame-Options "DENY" always;
+        add_header Content-Security-Policy "default-src 'none'; sandbox;" always;
+
+        # Force download for non-image/non-video uploads (PDFs, archives, text, audio)
+        location ~* ^/media/src/.*\.(?!jpe?g$|png$|gif$|webp$|webm$|mp4$)[^.]+$ {
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header X-Frame-Options "DENY" always;
+            add_header Content-Security-Policy "default-src 'none'; sandbox;" always;
+            add_header Content-Disposition "attachment" always;
+        }
     }
 
     # Proxy all dynamic requests to Gunicorn socket
     location / {
         include proxy_params;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
         proxy_pass http://unix:/run/pyuchan.sock;
         proxy_redirect off;
     }

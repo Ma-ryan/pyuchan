@@ -312,6 +312,17 @@ hr {
     color: var(--link-hover);
 }
 
+/* Quotelinks in comment bodies */
+.quotelink {
+    color: var(--link-color) !important;
+    text-decoration: underline;
+}
+
+.quotelink-dead {
+    color: #707070 !important;
+    text-decoration: line-through;
+}
+
 /* Post Body Content (4chan-style margins and indentation) */
 .post-content {
     font-size: 10pt;

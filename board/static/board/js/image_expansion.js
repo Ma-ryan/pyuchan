@@ -25,13 +25,6 @@ document.addEventListener('DOMContentLoaded', () => {
         // Prevent opening the URL and expand inline
         e.preventDefault();
 
-        // Skip if target file is a video (handled by details/inline-video)
-        const isVideo = /\.(webm|mp4)$/i.test(fullSrc);
-        if (isVideo) return;
-
-        // Prevent opening the URL
-        e.preventDefault();
-
         // Toggle state
         const isExpanded = img.classList.contains('inline-expanded');
 

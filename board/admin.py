@@ -1,13 +1,15 @@
 from datetime import timedelta
 from django import forms
 from django.contrib import admin, messages
-from django.shortcuts import render, redirect
+from django.shortcuts import render
+from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
 from django.db import transaction
-from django.db.models import F
+from django.db.models import F, Q
+from django.db.models.functions import Greatest
 
-from .conf import DEFAULT_BAN_DURATION_DAYS
+from .conf import DEFAULT_BAN_DURATION_DAYS, MAX_BAN_DURATION_DAYS
 from .models import Board, Thread, Post, Ban, Report, BannedFile, WordFilter, AuditLog
 from .services import delete_post_media, log_staff_action, move_thread_to_board
 
@@ -21,7 +23,7 @@ class MoveThreadForm(forms.Form):
     )
 
 
-@admin.action(description="Move selected thread(s) to another board...")
+@admin.action(description="Move selected thread(s) to another board...", permissions=['change'])
 def move_thread_admin_action(modeladmin, request, queryset):
     if 'apply' in request.POST:
         form = MoveThreadForm(request.POST)
@@ -79,6 +81,15 @@ class WordFilterAdmin(admin.ModelAdmin):
     search_fields = ('pattern', 'replacement', 'reason')
     list_editable = ('replacement', 'action', 'is_active')
 
+    def save_model(self, request, obj, form, change):
+        super().save_model(request, obj, form, change)
+        verb = "Updated" if change else "Created"
+        log_staff_action(
+            staff_user=request.user,
+            action='word_filter_create',
+            details=f"{verb} word filter [{obj.match_type}/{obj.action}]: '{obj.pattern}'",
+        )
+
 
 @admin.register(BannedFile)
 class BannedFileAdmin(admin.ModelAdmin):
@@ -106,50 +117,83 @@ class ReportAdmin(admin.ModelAdmin):
     board_link.short_description = "Board"
 
     def post_link(self, obj):
-        return format_html(
-            '<a href="/admin/board/post/{}/change/">No. {}</a>',
-            obj.post.id,
-            obj.post.post_num
-        )
+        url = reverse('admin:board_post_change', args=[obj.post.id])
+        return format_html('<a href="{}">No. {}</a>', url, obj.post.post_num)
     post_link.short_description = "Target Post"
 
     def reporter_ip_hash(self, obj):
         return obj.ip_hash[:12] + "..."
     reporter_ip_hash.short_description = "Reporter IP"
 
-    @admin.action(description="Mark selected reports as cleared")
+    @admin.action(description="Mark selected reports as cleared", permissions=['change'])
     def clear_reports(self, request, queryset):
+        reports = list(queryset.select_related('board', 'post'))
         count = queryset.update(is_cleared=True)
+        for r in reports:
+            log_staff_action(
+                staff_user=request.user,
+                action='clear_report',
+                board=r.board,
+                details=f"Cleared report #{r.id} on post No. {r.post.post_num}",
+                post_num=r.post.post_num,
+                ip_hash=r.post.ip_hash,
+            )
         self.message_user(request, f"Marked {count} report(s) as cleared.")
 
-    @admin.action(description="Delete target posts and clear reports")
+    @admin.action(description="Delete target posts and clear reports", permissions=['delete'])
     def delete_reported_posts(self, request, queryset):
+        if not request.user.has_perm('board.delete_post'):
+            self.message_user(request, "You do not have permission to delete posts.", messages.ERROR)
+            return
+
         deleted_thread_ids = set()
+        deleted_post_ids = set()
         with transaction.atomic():
-            posts = list(queryset.select_related('post', 'post__thread'))
-            for r in posts:
+            reports = list(queryset.select_related('board', 'post', 'post__thread'))
+            for r in reports:
                 p = r.post
-                if p.thread_id in deleted_thread_ids:
+                if p.id in deleted_post_ids or p.thread_id in deleted_thread_ids:
                     continue
                 thread = p.thread
+                p_num = p.post_num
+                p_ip = p.ip_hash
                 if p.is_op:
                     deleted_thread_ids.add(thread.id)
+                    deleted_post_ids.add(p.id)
                     for rep in thread.posts.all():
                         delete_post_media(rep)
                     thread.delete()
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_thread',
+                        board=r.board,
+                        details=f"Deleted reported thread (OP No. {p_num}) via admin report action",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
                 else:
+                    deleted_post_ids.add(p.id)
                     delete_post_media(p)
                     p.delete()
-                    thread.post_count = F('post_count') - 1
-                    thread.save(update_fields=['post_count'])
+                    Thread.objects.filter(id=thread.id).update(
+                        post_count=Greatest(F('post_count') - 1, 0)
+                    )
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_post',
+                        board=r.board,
+                        details=f"Deleted reported reply No. {p_num} via admin report action",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
             queryset.update(is_cleared=True)
-        self.message_user(request, f"Purged posts and resolved {len(posts)} report(s).")
+        self.message_user(request, f"Purged {len(deleted_post_ids)} post(s) and resolved {len(reports)} report(s).")
 
 
 class MassBanForm(forms.Form):
     _selected_action = forms.CharField(widget=forms.MultipleHiddenInput)
     reason = forms.CharField(max_length=255, initial="Rule violation", required=True)
-    duration_value = forms.IntegerField(min_value=1, initial=DEFAULT_BAN_DURATION_DAYS, required=False)
+    duration_value = forms.IntegerField(min_value=1, max_value=MAX_BAN_DURATION_DAYS * 24, initial=DEFAULT_BAN_DURATION_DAYS, required=False)
     duration_unit = forms.ChoiceField(
         choices=[('hours', 'Hour(s)'), ('days', 'Day(s)'), ('weeks', 'Week(s)')],
         initial='days',
@@ -160,8 +204,12 @@ class MassBanForm(forms.Form):
     delete_posts = forms.BooleanField(required=False, initial=True, label="Delete Selected Posts")
 
 
-@admin.action(description="Ban posters of selected posts (custom duration)...")
+@admin.action(description="Ban posters of selected posts (custom duration)...", permissions=['change'])
 def mass_ban_action(modeladmin, request, queryset):
+    if not request.user.has_perm('board.add_ban'):
+        modeladmin.message_user(request, "You do not have permission to issue bans.", messages.ERROR)
+        return None
+
     if 'apply' in request.POST:
         form = MassBanForm(request.POST)
         if form.is_valid():
@@ -170,32 +218,49 @@ def mass_ban_action(modeladmin, request, queryset):
             # A blank duration falls back to the default number of days instead
             # of silently creating a permanent ban.
             duration_val = form.cleaned_data['duration_value'] or DEFAULT_BAN_DURATION_DAYS
-            duration_unit = form.cleaned_data['duration_unit']
+            duration_unit = form.cleaned_data['duration_unit'] or 'days'
             is_global = form.cleaned_data['is_global']
-            delete_posts = form.cleaned_data['delete_posts']
+            delete_posts = form.cleaned_data['delete_posts'] and request.user.has_perm('board.delete_post')
 
+            max_delta = timedelta(days=MAX_BAN_DURATION_DAYS)
             if is_perm:
                 expires_at = None
+                dur_str = "Permanent"
             elif duration_unit == 'hours':
-                expires_at = timezone.now() + timedelta(hours=duration_val)
+                expires_at = timezone.now() + min(timedelta(hours=duration_val), max_delta)
+                dur_str = f"{duration_val} hours"
             elif duration_unit == 'weeks':
-                expires_at = timezone.now() + timedelta(weeks=duration_val)
+                expires_at = timezone.now() + min(timedelta(weeks=duration_val), max_delta)
+                dur_str = f"{duration_val} weeks"
             else:
-                expires_at = timezone.now() + timedelta(days=duration_val)
+                expires_at = timezone.now() + min(timedelta(days=duration_val), max_delta)
+                dur_str = f"{duration_val} days"
 
             bans_created = 0
             deleted_thread_ids = set()
             with transaction.atomic():
                 for post in queryset.select_related('board', 'thread'):
-                    if post.ip_hash:
+                    p_num = post.post_num
+                    p_ip = post.ip_hash
+                    p_board = post.board
+                    if p_ip:
                         Ban.objects.create(
-                            board=None if is_global else post.board,
-                            ip_hash=post.ip_hash,
+                            board=None if is_global else p_board,
+                            ip_hash=p_ip,
                             reason=reason,
                             expires_at=expires_at,
                             staff_user=request.user
                         )
                         bans_created += 1
+                        scope_str = "Global" if is_global else f"/{p_board.uri}/"
+                        log_staff_action(
+                            staff_user=request.user,
+                            action='ban_user',
+                            board=None if is_global else p_board,
+                            details=f"Issued {dur_str} mass ban [{scope_str}]. Reason: '{reason}'",
+                            post_num=p_num,
+                            ip_hash=p_ip,
+                        )
 
                     if delete_posts:
                         if post.thread_id in deleted_thread_ids:
@@ -206,11 +271,28 @@ def mass_ban_action(modeladmin, request, queryset):
                             for rep in thread.posts.all():
                                 delete_post_media(rep)
                             thread.delete()
+                            log_staff_action(
+                                staff_user=request.user,
+                                action='delete_thread',
+                                board=p_board,
+                                details=f"Deleted thread (OP No. {p_num}) via mass ban",
+                                post_num=p_num,
+                                ip_hash=p_ip,
+                            )
                         else:
                             delete_post_media(post)
                             post.delete()
-                            thread.post_count = F('post_count') - 1
-                            thread.save(update_fields=['post_count'])
+                            Thread.objects.filter(id=thread.id).update(
+                                post_count=Greatest(F('post_count') - 1, 0)
+                            )
+                            log_staff_action(
+                                staff_user=request.user,
+                                action='delete_post',
+                                board=p_board,
+                                details=f"Deleted reply No. {p_num} via mass ban",
+                                post_num=p_num,
+                                ip_hash=p_ip,
+                            )
 
             modeladmin.message_user(
                 request,
@@ -246,12 +328,14 @@ class PostInline(admin.TabularInline):
     show_change_link = True
 
     def thumbnail_preview(self, instance):
-        if instance.thumbnail:
+        if instance.thumbnail and instance.image:
             return format_html(
                 '<a href="{}" target="_blank"><img src="{}" style="max-height: 50px;" /></a>',
                 instance.image.url,
                 instance.thumbnail.url,
             )
+        elif instance.thumbnail:
+            return format_html('<img src="{}" style="max-height: 50px;" />', instance.thumbnail.url)
         return "-"
     thumbnail_preview.short_description = "Media"
 
@@ -266,17 +350,31 @@ class ThreadAdmin(admin.ModelAdmin):
     list_select_related = ('board',)
     inlines = [PostInline]
 
-    @admin.action(description="Toggle sticky status")
+    @admin.action(description="Toggle sticky status", permissions=['change'])
     def toggle_sticky(self, request, queryset):
-        for thread in queryset:
+        for thread in queryset.select_related('board'):
             thread.is_sticky = not thread.is_sticky
             thread.save(update_fields=['is_sticky'])
+            state_str = "Stickied" if thread.is_sticky else "Unstickied"
+            log_staff_action(
+                staff_user=request.user,
+                action='toggle_sticky',
+                board=thread.board,
+                details=f"{state_str} thread {thread.id} via admin",
+            )
 
-    @admin.action(description="Toggle locked status")
+    @admin.action(description="Toggle locked status", permissions=['change'])
     def toggle_lock(self, request, queryset):
-        for thread in queryset:
+        for thread in queryset.select_related('board'):
             thread.is_locked = not thread.is_locked
             thread.save(update_fields=['is_locked'])
+            state_str = "Locked" if thread.is_locked else "Unlocked"
+            log_staff_action(
+                staff_user=request.user,
+                action='toggle_lock',
+                board=thread.board,
+                details=f"{state_str} thread {thread.id} via admin",
+            )
 
 
 @admin.register(Post)
@@ -304,12 +402,14 @@ class PostAdmin(admin.ModelAdmin):
     short_content.short_description = "Body"
 
     def media_preview(self, instance):
-        if instance.thumbnail:
+        if instance.thumbnail and instance.image:
             return format_html(
                 '<a href="{}" target="_blank"><img src="{}" style="max-height: 60px; max-width: 60px;" /></a>',
                 instance.image.url,
                 instance.thumbnail.url,
             )
+        elif instance.thumbnail:
+            return format_html('<img src="{}" style="max-height: 60px; max-width: 60px;" />', instance.thumbnail.url)
         elif instance.image:
             return format_html(
                 '<a href="{}" target="_blank"><img src="{}" style="max-height: 60px; max-width: 60px;" /></a>',
@@ -322,52 +422,112 @@ class PostAdmin(admin.ModelAdmin):
     def delete_model(self, request, obj):
         with transaction.atomic():
             thread = obj.thread
+            p_num = obj.post_num
+            p_ip = obj.ip_hash
+            p_board = obj.board
             if obj.is_op:
                 for rep in thread.posts.all():
                     delete_post_media(rep)
                 thread.delete()
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_thread',
+                    board=p_board,
+                    details=f"Deleted thread (OP No. {p_num}) via admin",
+                    post_num=p_num,
+                    ip_hash=p_ip,
+                )
             else:
                 delete_post_media(obj)
                 obj.delete()
-                thread.post_count = F('post_count') - 1
-                thread.save(update_fields=['post_count'])
+                Thread.objects.filter(id=thread.id).update(
+                    post_count=Greatest(F('post_count') - 1, 0)
+                )
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_post',
+                    board=p_board,
+                    details=f"Deleted reply No. {p_num} via admin",
+                    post_num=p_num,
+                    ip_hash=p_ip,
+                )
 
     def delete_queryset(self, request, queryset):
         deleted_thread_ids = set()
         with transaction.atomic():
-            for post in queryset.select_related('thread'):
+            for post in queryset.select_related('board', 'thread'):
                 if post.thread_id in deleted_thread_ids:
                     continue
                 thread = post.thread
+                p_num = post.post_num
+                p_ip = post.ip_hash
+                p_board = post.board
                 if post.is_op:
                     deleted_thread_ids.add(thread.id)
                     for rep in thread.posts.all():
                         delete_post_media(rep)
                     thread.delete()
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_thread',
+                        board=p_board,
+                        details=f"Deleted thread (OP No. {p_num}) via admin bulk delete",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
                 else:
                     delete_post_media(post)
                     post.delete()
-                    thread.post_count = F('post_count') - 1
-                    thread.save(update_fields=['post_count'])
+                    Thread.objects.filter(id=thread.id).update(
+                        post_count=Greatest(F('post_count') - 1, 0)
+                    )
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_post',
+                        board=p_board,
+                        details=f"Deleted reply No. {p_num} via admin bulk delete",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
 
-    @admin.action(description="BAN: Issue 3-day global ban to selected poster(s)")
+    @admin.action(description="BAN: Issue 3-day global ban to selected poster(s)", permissions=['change'])
     def ban_ip_hash_3_days(self, request, queryset):
+        if not request.user.has_perm('board.add_ban'):
+            self.message_user(request, "You do not have permission to issue bans.", messages.ERROR)
+            return
+
         ip_hashes = set(queryset.exclude(ip_hash="").values_list('ip_hash', flat=True))
-        expiry = timezone.now() + timedelta(days=3)
+        now = timezone.now()
+        expiry = now + timedelta(days=3)
         created_count = 0
 
         for h in ip_hashes:
-            _, created = Ban.objects.get_or_create(
+            has_active = Ban.objects.filter(
                 ip_hash=h,
-                board=None,
-                defaults={'reason': 'Spam / Rule violation', 'expires_at': expiry}
-            )
-            if created:
+                board__isnull=True,
+            ).filter(
+                Q(expires_at__isnull=True) | Q(expires_at__gt=now)
+            ).exists()
+            if not has_active:
+                Ban.objects.create(
+                    ip_hash=h,
+                    board=None,
+                    reason='Spam / Rule violation',
+                    expires_at=expiry,
+                    staff_user=request.user,
+                )
                 created_count += 1
+                log_staff_action(
+                    staff_user=request.user,
+                    action='ban_user',
+                    board=None,
+                    details="Issued 3 days global ban via admin quick action.",
+                    ip_hash=h,
+                )
 
         self.message_user(request, f"Applied 3-day global bans to {created_count} IP hash(es).")
 
-    @admin.action(description="PURGE: Delete selected AND all other posts matching their IP hash")
+    @admin.action(description="PURGE: Delete selected AND all other posts matching their IP hash", permissions=['delete'])
     def delete_all_by_same_ip_hash(self, request, queryset):
         ip_hashes = set(queryset.exclude(ip_hash="").values_list('ip_hash', flat=True))
         if not ip_hashes:
@@ -376,21 +536,41 @@ class PostAdmin(admin.ModelAdmin):
 
         deleted_thread_ids = set()
         with transaction.atomic():
-            matching_posts = list(Post.objects.filter(ip_hash__in=ip_hashes).select_related('thread'))
+            matching_posts = list(Post.objects.filter(ip_hash__in=ip_hashes).select_related('board', 'thread'))
             for post in matching_posts:
                 if post.thread_id in deleted_thread_ids:
                     continue
                 thread = post.thread
+                p_num = post.post_num
+                p_ip = post.ip_hash
+                p_board = post.board
                 if post.is_op:
                     deleted_thread_ids.add(thread.id)
                     for rep in thread.posts.all():
                         delete_post_media(rep)
                     thread.delete()
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_thread',
+                        board=p_board,
+                        details=f"Purged thread (OP No. {p_num}) by IP hash via admin",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
                 else:
                     delete_post_media(post)
                     post.delete()
-                    thread.post_count = F('post_count') - 1
-                    thread.save(update_fields=['post_count'])
+                    Thread.objects.filter(id=thread.id).update(
+                        post_count=Greatest(F('post_count') - 1, 0)
+                    )
+                    log_staff_action(
+                        staff_user=request.user,
+                        action='delete_post',
+                        board=p_board,
+                        details=f"Purged reply No. {p_num} by IP hash via admin",
+                        post_num=p_num,
+                        ip_hash=p_ip,
+                    )
 
         self.message_user(request, f"Purged {len(matching_posts)} posts associated with {len(ip_hashes)} IP hash(es).")
 

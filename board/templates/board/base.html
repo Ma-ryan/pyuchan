@@ -15,7 +15,7 @@
     </script>
     <title>{% block title %}/{{ board.uri }}/ - {{ board.title }}{% endblock %}</title>
     <!-- Dynamic Style Selector: Checks cookie, defaults to Burichan (Yotsuba B) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=25">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=26">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -23,7 +23,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (style === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=25';
+                link.href = baseUrl + (style === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=26';
             }
         })();
     </script>
@@ -45,7 +45,7 @@
     {% if messages %}
         <div style="text-align: center; margin: 10px auto; max-width: 600px;">
             {% for message in messages %}
-                <div style="padding: 6px 12px; margin-bottom: 6px; font-weight: bold; background: {% if message.tags == 'error' %}#ffdddd; color: #ba2121; border: 1px solid #ba2121;{% else %}#ddffdd; color: #117743; border: 1px solid #117743;{% endif %}">
+                <div style="padding: 6px 12px; margin-bottom: 6px; font-weight: bold; background: {% if 'error' in message.tags %}#ffdddd; color: #ba2121; border: 1px solid #ba2121;{% elif 'warning' in message.tags %}#fff6dd; color: #8a6d3b; border: 1px solid #8a6d3b;{% else %}#ddffdd; color: #117743; border: 1px solid #117743;{% endif %}">
                     {{ message }}
                 </div>
             {% endfor %}
@@ -74,7 +74,7 @@
     </div>
 
     <!-- Global Staff Modals -->
-    {% if user.is_staff and board %}
+    {% if user.is_staff and perms.board.change_post and board %}
     <!-- Public Staff Notice / Warning Dialog -->
     <dialog id="noticeModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
         <form method="post" action="{% url 'board:mod_notice' board.uri %}">
@@ -123,16 +123,16 @@
         }
     </script>
     <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
-    <script src="{% static 'board/js/backlinks.js' %}?v=4"></script>
-    <script src="{% static 'board/js/image_expansion.js' %}?v=1"></script>
-    <script src="{% static 'board/js/quick_reply.js' %}?v=6"></script>
-    <script src="{% static 'board/js/thread_updater.js' %}?v=2"></script>
+    <script src="{% static 'board/js/backlinks.js' %}?v=5"></script>
+    <script src="{% static 'board/js/image_expansion.js' %}?v=2"></script>
+    <script src="{% static 'board/js/quick_reply.js' %}?v=7"></script>
+    <script src="{% static 'board/js/thread_updater.js' %}?v=3"></script>
     <script>
         function changeBoardStyle(styleName) {
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleName === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=25';
+                link.href = baseUrl + (styleName === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=26';
             }
             document.cookie = 'pyuchan_style=' + encodeURIComponent(styleName) + '; path=/; max-age=31536000; SameSite=Lax';
 

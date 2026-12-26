@@ -36,7 +36,7 @@
                     {% if row.op.subject %}<strong>{{ row.op.subject }}</strong> - {% endif %}
                     <span style="color: #444;">{{ row.snippet }}</span>
                 </td>
-                <td style="padding: 6px 4px; text-align: center;">{{ row.post_count|add:"-1" }}</td>
+                <td style="padding: 6px 4px; text-align: center;">{{ row.reply_count }}</td>
                 <td style="padding: 6px 4px; text-align: center;">{{ row.image_count }}</td>
                 <td style="padding: 6px 4px; text-align: right;">
                     {{ row.thread.archived_at|post_date }}
