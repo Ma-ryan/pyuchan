@@ -33,7 +33,7 @@ def post_date(dt):
     return mark_safe(f'<span class="post-date" data-utc="{epoch_ms}">{formatted}</span>')
 
 
-ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp'}
+ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.jxl'}
 
 
 @register.simple_tag

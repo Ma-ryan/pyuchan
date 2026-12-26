@@ -22,6 +22,7 @@ from board.admin import PostAdmin, ReportAdmin, ThreadAdmin, move_thread_admin_a
 from board.captcha import generate_captcha_challenge
 from board.dnsbl import TOR_CACHE_KEY, is_tor_exit_node
 from board.forms import PostForm
+from board.jxl import parse_jxl_dimensions, validate_jxl_before_decode
 from board.models import AuditLog, Ban, Board, Post, Report, Thread, WordFilter
 from board.parser import parse_post_content
 from board.services import (
@@ -52,6 +53,28 @@ def _make_jpeg_with_exif() -> bytes:
     exif[0x0110] = "SecretCameraModel"
     buf = io.BytesIO()
     img.save(buf, format="JPEG", exif=exif)
+    return buf.getvalue()
+
+
+def _make_jxl_bytes(width=32, height=24, mode="RGB", with_exif=False, lossless=True) -> bytes:
+    # Use a multi-color gradient so any lossy re-encoding would alter pixel values
+    img = Image.new(mode, (width, height))
+    pixels = []
+    for y in range(height):
+        for x in range(width):
+            r = (x * 7 + y * 3) % 256
+            g = (x * 5 + y * 11) % 256
+            b = (x * 13 + y * 2) % 256
+            pixels.append((r, g, b, (x * 9) % 256) if mode == "RGBA" else (r, g, b))
+    img.putdata(pixels)
+
+    buf = io.BytesIO()
+    if with_exif:
+        exif = img.getexif()
+        exif[0x010F] = "SecretJXLCamera"
+        img.save(buf, format="JXL", lossless=lossless, exif=exif.tobytes(), num_threads=1)
+    else:
+        img.save(buf, format="JXL", lossless=lossless, exif=b"", num_threads=1)
     return buf.getvalue()
 
 
@@ -620,3 +643,94 @@ class PyuchanSecurityAndBugTests(TestCase):
         vid_post.refresh_from_db()
         self.assertTrue(bool(vid_post.thumbnail))
         self.assertEqual((vid_post.image_width, vid_post.image_height), (320, 240))
+
+    # --- 11. JPEG XL (.jxl) Support ---
+
+    def test_jxl_upload_validation_exif_stripping_and_thumbnailing(self):
+        jxl_with_exif = _make_jxl_bytes(width=80, height=60, mode="RGB", with_exif=True)
+        self.assertIn(b"SecretJXLCamera", jxl_with_exif)
+        self.assertEqual(parse_jxl_dimensions(jxl_with_exif), (80, 60))
+
+        # Valid JXL passes PostForm validation
+        valid_jxl = SimpleUploadedFile("art.jxl", jxl_with_exif, content_type="image/jxl")
+        form_ok = PostForm(data={"content": "jxl post"}, files={"file": valid_jxl}, is_thread=False)
+        self.assertTrue(form_ok.is_valid(), form_ok.errors)
+
+        # RGBA JXL also passes
+        rgba_jxl = SimpleUploadedFile("alpha.jxl", _make_jxl_bytes(40, 40, mode="RGBA"), content_type="image/jxl")
+        form_rgba = PostForm(data={"content": "rgba jxl"}, files={"file": rgba_jxl}, is_thread=False)
+        self.assertTrue(form_rgba.is_valid(), form_rgba.errors)
+
+        # PNG disguised as .jxl is rejected
+        fake_jxl = SimpleUploadedFile("fake.jxl", _make_png_bytes(), content_type="image/jxl")
+        form_fake = PostForm(data={"content": "fake"}, files={"file": fake_jxl}, is_thread=False)
+        self.assertFalse(form_fake.is_valid())
+        self.assertIn("file", form_fake.errors)
+
+        # Oversized pixel count is blocked pre-decode by validate_jxl_before_decode
+        with self.assertRaises(ValueError):
+            validate_jxl_before_decode(jxl_with_exif, max_pixels=100)
+
+        # prepare_raw_upload strips EXIF container boxes losslessly without altering pixels
+        with Image.open(io.BytesIO(jxl_with_exif)) as orig_im:
+            orig_pixels = orig_im.tobytes()
+
+        valid_jxl.seek(0)
+        clean_file, _, _, _ = prepare_raw_upload(valid_jxl)
+        cleaned_bytes = clean_file.read()
+        self.assertNotIn(b"SecretJXLCamera", cleaned_bytes)
+        self.assertEqual(parse_jxl_dimensions(cleaned_bytes), (80, 60))
+        with Image.open(io.BytesIO(cleaned_bytes)) as clean_im:
+            self.assertNotIn("exif", clean_im.info)
+            self.assertEqual(clean_im.tobytes(), orig_pixels)
+
+        # Bare lossless JXL codestream is preserved byte-for-byte
+        bare_jxl_bytes = _make_jxl_bytes(width=48, height=32, mode="RGB", with_exif=False, lossless=True)
+        bare_upload = SimpleUploadedFile("bare.jxl", bare_jxl_bytes, content_type="image/jxl")
+        bare_clean, _, _, _ = prepare_raw_upload(bare_upload)
+        self.assertEqual(bare_clean.read(), bare_jxl_bytes)
+
+        # Lossless WebP (VP8L) also preserves pixels bit-exact while stripping EXIF
+        webp_im = Image.new("RGB", (32, 24))
+        webp_im.putdata([((x * 7 + y * 3) % 256, (x * 5) % 256, (y * 11) % 256) for y in range(24) for x in range(32)])
+        webp_exif = webp_im.getexif()
+        webp_exif[0x010F] = "SecretWebPCamera"
+        webp_buf = io.BytesIO()
+        webp_im.save(webp_buf, format="WEBP", lossless=True, exif=webp_exif.tobytes())
+        raw_webp = webp_buf.getvalue()
+        self.assertIn(b"SecretWebPCamera", raw_webp)
+        webp_clean, _, _, _ = prepare_raw_upload(SimpleUploadedFile("lossless.webp", raw_webp, content_type="image/webp"))
+        cleaned_webp = webp_clean.read()
+        self.assertNotIn(b"SecretWebPCamera", cleaned_webp)
+        with Image.open(io.BytesIO(cleaned_webp)) as cw_im:
+            self.assertEqual(cw_im.tobytes(), webp_im.tobytes())
+
+        # Full post creation + Huey media task generates WebP thumbnail and dimensions
+        valid_jxl.seek(0)
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            post = create_post(
+                board_id=self.board_a.id,
+                content="JXL OP",
+                file=valid_jxl,
+                ip="198.51.100.91",
+            )
+        self.assertTrue(post.is_image)
+        self.assertEqual(post.file_ext, ".jxl")
+
+        process_post_media_task.call_local(post.id)
+        post.refresh_from_db()
+        self.assertEqual((post.image_width, post.image_height), (80, 60))
+        self.assertTrue(bool(post.thumbnail))
+        self.assertTrue(post.thumbnail.name.endswith(".webp"))
+        self.assertTrue(os.path.isfile(post.thumbnail.path))
+
+        # SecurityHeadersMiddleware serves .jxl inline (not as attachment) with sandbox CSP
+        import mimetypes
+        from board.middleware import SecurityHeadersMiddleware
+        from django.http import HttpResponse
+
+        self.assertEqual(mimetypes.guess_type("sample.jxl")[0], "image/jxl")
+        mw = SecurityHeadersMiddleware(lambda r: HttpResponse(cleaned_bytes, content_type="image/jxl"))
+        media_resp = mw(self.rf.get("/media/src/sample.jxl"))
+        self.assertNotIn("Content-Disposition", media_resp)
+        self.assertIn("sandbox", media_resp["Content-Security-Policy"])

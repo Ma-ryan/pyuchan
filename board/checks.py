@@ -2,6 +2,7 @@ import shutil
 from django.conf import settings
 from django.core.checks import Error, Warning, register
 from .conf import (
+    ALLOWED_IMAGE_EXTENSIONS,
     FFMPEG_PATH,
     FFPROBE_PATH,
     ALLOWED_VIDEO_EXTENSIONS,
@@ -112,4 +113,22 @@ def check_proxy_ip_config(app_configs, **kwargs):
                 id="board.W005",
             )
         ]
+    return []
+
+
+@register()
+def check_jxl_plugin_installed(app_configs, **kwargs):
+    """
+    Warns if '.jxl' uploads are enabled without pillow-jxl-plugin installed.
+    """
+    if '.jxl' in ALLOWED_IMAGE_EXTENSIONS:
+        from .jxl import JXL_AVAILABLE
+        if not JXL_AVAILABLE:
+            return [
+                Warning(
+                    "'.jxl' is in ALLOWED_IMAGE_EXTENSIONS, but 'pillow-jxl-plugin' is not installed.",
+                    hint="Install pillow-jxl-plugin (pip install pillow-jxl-plugin) or remove '.jxl' from ALLOWED_IMAGE_EXTENSIONS in board/config.py.",
+                    id="board.W006",
+                )
+            ]
     return []

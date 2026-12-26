@@ -17,7 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!fullSrc) return;
 
         // Skip expansion for videos, audio files, archives, and documents
-        const isExpandableImage = /\.(jpe?g|png|gif|webp)$/i.test(fullSrc);
+        const isExpandableImage = /\.(jpe?g|png|gif|webp|jxl)$/i.test(fullSrc);
         if (!isExpandableImage) {
             return; // Allow native browser link navigation / download
         }

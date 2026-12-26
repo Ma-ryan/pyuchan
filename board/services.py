@@ -37,6 +37,7 @@ from .conf import (
     WEBP_QUALITY,
 )
 from .dnsbl import check_ip_reputation, ProxyBlockedException
+from .jxl import strip_jxl_metadata
 from .models import Ban, Board, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
 from .tripcode import MAX_NAME_LENGTH, parse_name_field
@@ -479,15 +480,42 @@ def delete_post_or_file(post_id: int, password: str, file_only: bool = False, bo
 
 # --- Media Ingestion ---
 
+def _is_lossless_webp(raw_data: bytes) -> bool:
+    """Checks RIFF chunks for a lossless VP8L bitstream."""
+    if len(raw_data) < 12 or raw_data[:4] != b'RIFF' or raw_data[8:12] != b'WEBP':
+        return False
+    pos = 12
+    total = len(raw_data)
+    while pos + 8 <= total:
+        fourcc = raw_data[pos:pos + 4]
+        chunk_size = int.from_bytes(raw_data[pos + 4:pos + 8], 'little')
+        if fourcc == b'VP8L':
+            return True
+        if fourcc == b'VP8 ':
+            return False
+        pos += 8 + chunk_size + (chunk_size & 1)
+    return False
+
+
 def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
     """
-    Re-encodes static JPEG/PNG/WebP images through Pillow to strip EXIF/GPS/XMP
-    metadata and trailing polyglot bytes while preserving animated GIF/WebP frames.
+    Strips EXIF/GPS/XMP metadata from uploaded static images.
+    - JPEG XL (.jxl): losslessly strips container metadata boxes without
+      re-encoding image pixels (bare codestreams are preserved byte-for-byte).
+    - PNG (.png) & lossless WebP (VP8L): re-encoded losslessly without metadata.
+    - JPEG (.jpg/.jpeg) & lossy WebP: re-encoded via Pillow without metadata.
+    - Animated GIF/WebP: preserved untouched to avoid breaking frames.
     """
-    if ext not in ('.jpg', '.jpeg', '.png', '.webp'):
+    if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.jxl'):
         return raw_data
 
     try:
+        if ext == '.jxl':
+            stripped = strip_jxl_metadata(raw_data, Image.MAX_IMAGE_PIXELS)
+            with Image.open(io.BytesIO(stripped)) as img:
+                img.verify()
+            return stripped
+
         with Image.open(io.BytesIO(raw_data)) as img:
             if getattr(img, 'is_animated', False):
                 return raw_data
@@ -501,8 +529,12 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
                 img.save(out, format='PNG', optimize=True)
             elif ext == '.webp':
                 if img.mode not in ('RGB', 'RGBA'):
-                    img = img.convert('RGBA' if 'transparency' in img.info else 'RGB')
-                img.save(out, format='WEBP', quality=WEBP_QUALITY)
+                    has_alpha = img.mode == 'LA' or 'transparency' in img.info
+                    img = img.convert('RGBA' if has_alpha else 'RGB')
+                if _is_lossless_webp(raw_data):
+                    img.save(out, format='WEBP', lossless=True)
+                else:
+                    img.save(out, format='WEBP', quality=WEBP_QUALITY)
             return out.getvalue()
     except Exception:
         raise ValidationError("The uploaded file is not a valid or supported image.")

@@ -26,7 +26,7 @@ A lightweight, modern, and authentic imageboard engine written in Python 3 and D
 
 - **Classic Styling:** Faithful Yotsuba (Futaba) and Yotsuba B (Burichan) colour schemes with instant, cookie-persisted client-side theme switching.
 - **Asynchronous Media Pipeline:** Low-latency response times with background media handling powered by Huey. Generates lightweight WebP thumbnails and extracts video dimensions using Pillow and FFmpeg.
-- **Multi-Format Upload Support:** Supports images (`.jpg`, `.png`, `.gif`, `.webp`), videos (`.webm`, `.mp4`), audio (`.mp3`, `.ogg`, `.flac`, `.wav`), and archives (`.zip`, `.7z`, `.tar.gz`) with custom filetype iconography.
+- **Multi-Format Upload Support:** Supports images (`.jpg`, `.png`, `.gif`, `.webp`, `.jxl`), videos (`.webm`, `.mp4`), audio (`.mp3`, `.ogg`, `.flac`, `.wav`), and archives (`.zip`, `.7z`, `.tar.gz`) with custom filetype iconography.
 - **Security & Anti-Abuse:**
   - Distorted, unpadded procedural CAPTCHA backed by atomic, one-time cache tokens.
   - Hardened IP extraction relying strictly on `REMOTE_ADDR` to prevent `X-Forwarded-For` spoofing.
@@ -325,7 +325,8 @@ server {
     }
 
     # Uploaded files directly served by Nginx (sandboxed to block active content;
-    # for strongest isolation, serve /media/ from a separate cookie-less domain)
+    # for strongest isolation, serve /media/ from a separate cookie-less domain).
+    # Note: Ensure `image/jxl jxl;` is included in /etc/nginx/mime.types.
     location /media/ {
         alias /opt/pyuchan/media/;
         expires 7d;
@@ -335,7 +336,7 @@ server {
         add_header Content-Security-Policy "default-src 'none'; sandbox;" always;
 
         # Force download for non-image/non-video uploads (PDFs, archives, text, audio)
-        location ~* ^/media/src/.*\.(?!jpe?g$|png$|gif$|webp$|webm$|mp4$)[^.]+$ {
+        location ~* ^/media/src/.*\.(?!jpe?g$|png$|gif$|webp$|jxl$|webm$|mp4$)[^.]+$ {
             add_header X-Content-Type-Options "nosniff" always;
             add_header X-Frame-Options "DENY" always;
             add_header Content-Security-Policy "default-src 'none'; sandbox;" always;

@@ -14,6 +14,7 @@ from .conf import (
     MAX_THUMB_SIZE,
     THUMB_WEBP_QUALITY,
 )
+from .jxl import validate_jxl_before_decode
 from .models import Post
 
 # Protect worker memory from decompression floods
@@ -128,6 +129,9 @@ def process_post_media_task(post_id: int):
                         pass
 
         elif post.is_image:
+            if post.file_ext == '.jxl':
+                with open(filepath, "rb") as jf:
+                    validate_jxl_before_decode(jf, Image.MAX_IMAGE_PIXELS)
             with Image.open(filepath) as img:
                 try:
                     img = ImageOps.exif_transpose(img)
@@ -145,7 +149,8 @@ def process_post_media_task(post_id: int):
 
                 if CONVERT_THUMBS_TO_WEBP:
                     if thumb_img.mode not in ("RGB", "RGBA"):
-                        thumb_img = thumb_img.convert("RGBA" if "transparency" in thumb_img.info else "RGB")
+                        has_alpha = thumb_img.mode == "LA" or "transparency" in thumb_img.info
+                        thumb_img = thumb_img.convert("RGBA" if has_alpha else "RGB")
                     thumb_img.save(thumb_io, format="WEBP", quality=THUMB_WEBP_QUALITY, method=4)
                     thumb_ext = ".webp"
                 else:

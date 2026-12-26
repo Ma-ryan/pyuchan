@@ -12,6 +12,7 @@ from .conf import (
     MAX_BODY_LENGTH,
 )
 from .captcha import is_captcha_required, verify_captcha_response
+from .jxl import validate_jxl_before_decode
 
 # Protect against decompression bomb denial-of-service
 Image.MAX_IMAGE_PIXELS = 64_000_000
@@ -22,6 +23,7 @@ _EXPECTED_IMAGE_FORMATS = {
     '.png': {'PNG'},
     '.gif': {'GIF'},
     '.webp': {'WEBP'},
+    '.jxl': {'JXL'},
 }
 
 _FORBIDDEN_VIDEO_PREFIXES = (
@@ -229,6 +231,12 @@ class PostForm(forms.ModelForm):
 
         # Synchronous verification of image headers and format/extension match
         if ext in ALLOWED_IMAGE_EXTENSIONS:
+            if ext == '.jxl':
+                try:
+                    validate_jxl_before_decode(f, Image.MAX_IMAGE_PIXELS)
+                    f.seek(0)
+                except ValueError as exc:
+                    raise forms.ValidationError(str(exc))
             try:
                 img = Image.open(f)
                 fmt = (img.format or '').upper()

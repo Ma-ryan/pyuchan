@@ -6,5 +6,6 @@ class BoardConfig(AppConfig):
     name = 'board'
 
     def ready(self):
-        # Register system checks
-        from . import checks
+        # Register Pillow JPEG XL plugin, MIME type, and Django system checks
+        from . import jxl  # noqa: F401
+        from . import checks  # noqa: F401

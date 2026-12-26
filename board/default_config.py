@@ -47,7 +47,7 @@ MAX_BAN_DURATION_DAYS = 3650  # 10 years upper bound for timed bans
 
 # Permitted image and video formats
 ALLOWED_IMAGE_EXTENSIONS = [
-    ".jpg", ".jpeg", ".png", ".gif", ".webp"
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".jxl"
 ]
 
 ALLOWED_VIDEO_EXTENSIONS = [
