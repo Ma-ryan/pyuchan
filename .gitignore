@@ -24,6 +24,7 @@ media/thumb/*
 # Secret and local overrides
 board/config.py
 local_settings.py
+.env
 
 # Static collected root
 staticfiles/

@@ -104,7 +104,9 @@ def check_proxy_ip_config(app_configs, **kwargs):
     Warns if forwarded IP headers are enabled without restricting trusted proxies.
     """
     use_xff = getattr(settings, 'USE_X_FORWARDED_FOR', False)
-    if (use_xff or CLIENT_IP_HEADER) and not TRUSTED_PROXIES:
+    client_header = getattr(settings, 'CLIENT_IP_HEADER', CLIENT_IP_HEADER)
+    trusted_proxies = getattr(settings, 'TRUSTED_PROXIES', TRUSTED_PROXIES)
+    if (use_xff or client_header) and not trusted_proxies:
         return [
             Warning(
                 "A forwarded client IP header is configured without TRUSTED_PROXIES. "

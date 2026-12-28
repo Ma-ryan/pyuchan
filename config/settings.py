@@ -97,33 +97,50 @@ USE_TZ = True
 BOARD_POST_DATE_FORMAT = 'y/m/d(D)H:i:s'
 
 # Static files (CSS, JavaScript, Images)
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+
+# Optional reverse-proxy overrides via environment variables (used by Docker / PaaS)
+_TRUSTED_PROXIES_ENV = os.environ.get('DJANGO_TRUSTED_PROXIES', '')
+if _TRUSTED_PROXIES_ENV:
+    TRUSTED_PROXIES = [p.strip() for p in _TRUSTED_PROXIES_ENV.split(',') if p.strip()]
+
+_CLIENT_IP_HEADER_ENV = os.environ.get('DJANGO_CLIENT_IP_HEADER', '').strip()
+if _CLIENT_IP_HEADER_ENV:
+    CLIENT_IP_HEADER = _CLIENT_IP_HEADER_ENV
 
 # Default primary key field type
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-# Dynamic Database Configuration
-if DB_ENGINE == 'postgres':
+# Dynamic Database Configuration (environment variables override board/config.py)
+_DB_ENGINE = os.environ.get('DJANGO_DB_ENGINE') or DB_ENGINE
+_DB_NAME = os.environ.get('DJANGO_DB_NAME') or DB_NAME
+_DB_USER = os.environ.get('DJANGO_DB_USER') or DB_USER
+_DB_PASSWORD = os.environ.get('DJANGO_DB_PASSWORD') if 'DJANGO_DB_PASSWORD' in os.environ else DB_PASSWORD
+_DB_HOST = os.environ.get('DJANGO_DB_HOST') or DB_HOST
+_DB_PORT = os.environ.get('DJANGO_DB_PORT') or DB_PORT
+
+if _DB_ENGINE == 'postgres':
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.postgresql',
-            'NAME': DB_NAME,
-            'USER': DB_USER,
-            'PASSWORD': DB_PASSWORD,
-            'HOST': DB_HOST,
-            'PORT': DB_PORT or '5432',
+            'NAME': _DB_NAME,
+            'USER': _DB_USER,
+            'PASSWORD': _DB_PASSWORD,
+            'HOST': _DB_HOST,
+            'PORT': _DB_PORT or '5432',
             'CONN_MAX_AGE': 60,
         }
     }
-elif DB_ENGINE == 'mysql':
+elif _DB_ENGINE == 'mysql':
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.mysql',
-            'NAME': DB_NAME,
-            'USER': DB_USER,
-            'PASSWORD': DB_PASSWORD,
-            'HOST': DB_HOST,
-            'PORT': DB_PORT or '3306',
+            'NAME': _DB_NAME,
+            'USER': _DB_USER,
+            'PASSWORD': _DB_PASSWORD,
+            'HOST': _DB_HOST,
+            'PORT': _DB_PORT or '3306',
             'OPTIONS': {
                 'charset': 'utf8mb4',
                 'init_command': "SET sql_mode='STRICT_TRANS_TABLES'",
@@ -135,7 +152,7 @@ else:
     DATABASES = {
         'default': {
             'ENGINE': 'django.db.backends.sqlite3',
-            'NAME': BASE_DIR / 'db.sqlite3',
+            'NAME': Path(os.environ['DJANGO_SQLITE_PATH']) if os.environ.get('DJANGO_SQLITE_PATH') else (BASE_DIR / 'db.sqlite3'),
             'OPTIONS': {
                 'timeout': 20,
             }
@@ -179,40 +196,58 @@ else:
         },
     }
 
-# Huey settings
+# Huey settings (uses RedisHuey when DJANGO_HUEY_REDIS_URL is configured)
+_HUEY_REDIS_URL = os.environ.get('DJANGO_HUEY_REDIS_URL')
+if _HUEY_REDIS_URL:
+    _HUEY_QUEUE_CONFIG = {
+        'huey_class': 'huey.RedisHuey',
+        'connection': {
+            'url': _HUEY_REDIS_URL,
+        },
+        'immediate': False,
+        'consumer': {
+            'workers': 2,
+            'worker_type': 'thread',
+        },
+    }
+else:
+    _HUEY_QUEUE_CONFIG = {
+        'huey_class': 'huey.SqliteHuey',
+        'filename': Path(os.environ['DJANGO_HUEY_SQLITE_PATH']) if os.environ.get('DJANGO_HUEY_SQLITE_PATH') else (BASE_DIR / 'huey_tasks.db'),
+        'immediate': False,  # True in unit tests to run synchronously
+        'consumer': {
+            'workers': 2,
+            'worker_type': 'thread',
+        },
+    }
+
 DJANGO_HUEY = {
     'default': 'media_tasks',
     'queues': {
-        'media_tasks': {
-            'huey_class': 'huey.SqliteHuey',  # or 'huey.RedisHuey' in production
-            'filename': BASE_DIR / 'huey_tasks.db',
-            'immediate': False,  # True in unit tests to run synchronously
-            'consumer': {
-                'workers': 2,
-                'worker_type': 'thread',
-            },
-        }
+        'media_tasks': _HUEY_QUEUE_CONFIG,
     }
 }
 
 # Uploaded Media
 MEDIA_URL = '/media/'
-MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
+MEDIA_ROOT = os.environ.get('DJANGO_MEDIA_ROOT') or os.path.join(BASE_DIR, 'media')
 
 # ==============================================================================
 # Production Security Settings (Enabled when DEBUG = False)
 # ==============================================================================
 if not DEBUG:
-    # Cookies & HTTPS Enforcement
-    SESSION_COOKIE_SECURE = True
-    CSRF_COOKIE_SECURE = True
-    SECURE_SSL_REDIRECT = True
-    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    _USE_HTTPS = os.environ.get('DJANGO_USE_HTTPS', 'True').lower() in ('true', '1', 'yes')
+    if _USE_HTTPS:
+        # Cookies & HTTPS Enforcement
+        SESSION_COOKIE_SECURE = True
+        CSRF_COOKIE_SECURE = True
+        SECURE_SSL_REDIRECT = True
+        SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 
-    # HTTP Strict Transport Security (HSTS)
-    SECURE_HSTS_SECONDS = 31536000     # 1 year
-    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
-    SECURE_HSTS_PRELOAD = True
+        # HTTP Strict Transport Security (HSTS)
+        SECURE_HSTS_SECONDS = 31536000     # 1 year
+        SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+        SECURE_HSTS_PRELOAD = True
 
     # Browser Defenses
     SECURE_CONTENT_TYPE_NOSNIFF = True

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install system media tools and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Django system, migration, and deploy checks
+        env:
+          DJANGO_DEBUG: "True"
+          DJANGO_SECRET_KEY: "ci-test-secret-key-not-used-in-production-0123456789"
+        run: |
+          python manage.py check
+          python manage.py makemigrations --check --dry-run
+          python manage.py collectstatic --noinput
+          DJANGO_DEBUG=False \
+            DJANGO_SECRET_KEY="ci-deploy-check-high-entropy-key-0123456789abcdef0123456789" \
+            DJANGO_CACHE_REDIS_URL="redis://127.0.0.1:6379/1" \
+            python manage.py check --deploy --fail-level WARNING
+
+      - name: Run unit test suite
+        env:
+          DJANGO_DEBUG: "True"
+          DJANGO_SECRET_KEY: "ci-test-secret-key-not-used-in-production-0123456789"
+        run: python manage.py test board -v 2
+
+      - name: Check JavaScript syntax
+        run: |
+          for f in board/static/board/js/*.js; do
+            node --check "$f"
+          done

@@ -17,8 +17,9 @@ A lightweight, modern, and authentic imageboard engine written in Python 3 and D
    - [5. Systemd Service Units](#5-systemd-service-units)
    - [6. Nginx Web Server Configuration](#6-nginx-web-server-configuration)
    - [7. Periodic Maintenance & Cron Jobs](#7-periodic-maintenance--cron-jobs)
-5. [Wakarimasen Migration](#wakarimasen-migration)
-6. [License](#license)
+5. [Docker Compose Deployment](#docker-compose-deployment)
+6. [Wakarimasen Migration](#wakarimasen-migration)
+7. [License](#license)
 
 ---
 
@@ -250,6 +251,7 @@ WorkingDirectory=/opt/pyuchan
 Environment="DJANGO_DEBUG=False"
 Environment="DJANGO_ALLOWED_HOSTS=example.com,www.example.com"
 Environment="DJANGO_CACHE_REDIS_URL=redis://127.0.0.1:6379/1"
+Environment="DJANGO_HUEY_REDIS_URL=redis://127.0.0.1:6379/2"
 ExecStart=/opt/pyuchan/.venv/bin/gunicorn config.wsgi:application \
     --workers 4 \
     --bind unix:/run/pyuchan.sock \
@@ -279,6 +281,8 @@ User=pyuchan
 Group=www-data
 WorkingDirectory=/opt/pyuchan
 Environment="DJANGO_DEBUG=False"
+Environment="DJANGO_CACHE_REDIS_URL=redis://127.0.0.1:6379/1"
+Environment="DJANGO_HUEY_REDIS_URL=redis://127.0.0.1:6379/2"
 ExecStart=/opt/pyuchan/.venv/bin/python manage.py djangohuey
 KillMode=mixed
 TimeoutStopSec=15
@@ -386,6 +390,39 @@ Add the following maintenance entries:
 # Refresh Tor bulk exit node IP cache once every 24 hours (runs at 03:00 UTC)
 0 3 * * * /opt/pyuchan/.venv/bin/python /opt/pyuchan/manage.py sync_tor_exits >> /opt/pyuchan/tor_sync.log 2>&1
 ```
+
+If the Huey media worker was stopped while files were uploaded, you can backfill missing thumbnails and image/video dimensions at any time:
+
+```bash
+sudo -u pyuchan /opt/pyuchan/.venv/bin/python /opt/pyuchan/manage.py regenerate_thumbnails
+```
+
+*(Supports `--board <uri>`, `--all`, `--enqueue`, and `--dry-run`.)*
+
+---
+
+## Docker Compose Deployment
+
+A self-contained `Dockerfile` and `compose.yaml` (PostgreSQL, Redis cache + Huey queue, Gunicorn, Huey worker, and Nginx) are included for containerized deployments:
+
+1. **Create your environment file:**
+   ```bash
+   cp .env.example .env
+   ```
+   Edit `.env` and set strong random values for `DJANGO_SECRET_KEY`, `DJANGO_IP_HASH_SECRET`, `DJANGO_TRIPCODE_SECRET`, and `POSTGRES_PASSWORD`.
+
+2. **Build and start the stack:**
+   ```bash
+   docker compose up -d --build
+   ```
+   The `web` container runs `migrate` and `collectstatic` automatically on startup, and Nginx listens on `http://127.0.0.1:8080` by default (`PYUCHAN_PORT`).
+
+3. **Create an initial admin account:**
+   ```bash
+   docker compose exec web python manage.py createsuperuser
+   ```
+
+> **Production TLS:** When placing a TLS reverse proxy (Caddy, Nginx, Traefik, etc.) in front of the stack, set `DJANGO_USE_HTTPS=True`, `DJANGO_ALLOWED_HOSTS=example.com`, and `DJANGO_CSRF_TRUSTED_ORIGINS=https://example.com` in `.env`, and forward `X-Forwarded-Proto: https` and `X-Real-IP`.
 
 ---
 

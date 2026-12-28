@@ -1,0 +1,94 @@
+x-app-env: &app-env
+  DJANGO_DEBUG: "False"
+  DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:?Set DJANGO_SECRET_KEY in .env}
+  DJANGO_IP_HASH_SECRET: ${DJANGO_IP_HASH_SECRET:-}
+  DJANGO_TRIPCODE_SECRET: ${DJANGO_TRIPCODE_SECRET:-}
+  DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+  DJANGO_CSRF_TRUSTED_ORIGINS: ${DJANGO_CSRF_TRUSTED_ORIGINS:-}
+  DJANGO_USE_HTTPS: ${DJANGO_USE_HTTPS:-False}
+  DJANGO_TRUSTED_PROXIES: ${DJANGO_TRUSTED_PROXIES:-127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
+  DJANGO_CLIENT_IP_HEADER: ${DJANGO_CLIENT_IP_HEADER:-HTTP_X_REAL_IP}
+  DJANGO_DB_ENGINE: postgres
+  DJANGO_DB_NAME: ${POSTGRES_DB:-pyuchan}
+  DJANGO_DB_USER: ${POSTGRES_USER:-pyuchan}
+  DJANGO_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+  DJANGO_DB_HOST: db
+  DJANGO_DB_PORT: "5432"
+  DJANGO_CACHE_REDIS_URL: redis://redis:6379/1
+  DJANGO_HUEY_REDIS_URL: redis://redis:6379/2
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-pyuchan}
+      POSTGRES_USER: ${POSTGRES_USER:-pyuchan}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pyuchan} -d ${POSTGRES_DB:-pyuchan}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web:
+    build: .
+    restart: unless-stopped
+    environment: *app-env
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+             python manage.py collectstatic --noinput &&
+             exec gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 4 --timeout 30"
+    volumes:
+      - media_data:/app/media
+      - staticfiles_data:/app/staticfiles
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  huey:
+    build: .
+    restart: unless-stopped
+    environment: *app-env
+    command: ["python", "manage.py", "djangohuey"]
+    volumes:
+      - media_data:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  nginx:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    ports:
+      - "${PYUCHAN_PORT:-8080}:80"
+    volumes:
+      - ./docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - media_data:/app/media:ro
+      - staticfiles_data:/app/staticfiles:ro
+    depends_on:
+      - web
+
+volumes:
+  postgres_data:
+  redis_data:
+  media_data:
+  staticfiles_data:

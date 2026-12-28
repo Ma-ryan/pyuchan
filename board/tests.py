@@ -734,3 +734,45 @@ class PyuchanSecurityAndBugTests(TestCase):
         media_resp = mw(self.rf.get("/media/src/sample.jxl"))
         self.assertNotIn("Content-Disposition", media_resp)
         self.assertIn("sandbox", media_resp["Content-Security-Policy"])
+
+    # --- 12. Production & Ops (STATIC_ROOT, regenerate_thumbnails, Huey Redis) ---
+
+    def test_static_root_configured_and_regenerate_thumbnails_command(self):
+        from django.conf import settings as dj_settings
+
+        self.assertTrue(bool(dj_settings.STATIC_ROOT))
+
+        # Create a post whose thumbnail was never generated (simulating Huey downtime)
+        _, op, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.95")
+        self.assertFalse(bool(op.thumbnail))
+
+        out_dry = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", self.board_a.uri, "--dry-run", stdout=out_dry)
+        self.assertIn("1 post(s) would be processed", out_dry.getvalue())
+        op.refresh_from_db()
+        self.assertFalse(bool(op.thumbnail))
+
+        # Synchronous regeneration backfills thumbnail & dimensions
+        out_run = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", self.board_a.uri, stdout=out_run)
+        self.assertIn("Regenerated 1 thumbnail(s)", out_run.getvalue())
+        op.refresh_from_db()
+        self.assertTrue(bool(op.thumbnail))
+        self.assertTrue(os.path.isfile(op.thumbnail.path))
+        self.assertEqual((op.image_width, op.image_height), (10, 10))
+
+        # Second run skips already-processed post unless --all is passed
+        out_skip = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", self.board_a.uri, stdout=out_skip)
+        self.assertIn("Regenerated 0 thumbnail(s) (skipped=1", out_skip.getvalue())
+
+        # --enqueue dispatches via Huey task instead of synchronous call_local
+        with patch("board.management.commands.regenerate_thumbnails.process_post_media_task") as mock_task:
+            out_enq = io.StringIO()
+            call_command("regenerate_thumbnails", "--board", self.board_a.uri, "--all", "--enqueue", stdout=out_enq)
+            mock_task.assert_called_once_with(op.id)
+            self.assertIn("Enqueued 1 thumbnail(s)", out_enq.getvalue())
+
+        # Invalid board raises CommandError
+        with self.assertRaises(CommandError):
+            call_command("regenerate_thumbnails", "--board", "nonexistent")
