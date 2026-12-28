@@ -776,3 +776,182 @@ class PyuchanSecurityAndBugTests(TestCase):
         # Invalid board raises CommandError
         with self.assertRaises(CommandError):
             call_command("regenerate_thumbnails", "--board", "nonexistent")
+
+    # --- 13. Core Polish: Lossless JPEG/WebP Stripping, Email/Sage, Error Pages/Favicon/Robots, Archive Pagination & Search ---
+
+    def test_lossless_jpeg_and_webp_metadata_stripping(self):
+        # Progressive JPEG with EXIF camera + orientation=6 + trailing polyglot bytes
+        im = Image.new("RGB", (32, 24))
+        im.putdata([((x * 7) % 256, (y * 11) % 256, ((x + y) * 5) % 256) for y in range(24) for x in range(32)])
+        exif = im.getexif()
+        exif[0x010F] = "SecretPhoneMake"
+        exif[0x0112] = 6
+        jpg_buf = io.BytesIO()
+        im.save(jpg_buf, format="JPEG", quality=85, progressive=True, exif=exif.tobytes())
+        raw_jpg = jpg_buf.getvalue() + b"TRAILING_BYTES"
+
+        clean_jpg_file, _, _, _ = prepare_raw_upload(SimpleUploadedFile("rot.jpg", raw_jpg, content_type="image/jpeg"))
+        cleaned_jpg = clean_jpg_file.read()
+        self.assertNotIn(b"SecretPhoneMake", cleaned_jpg)
+        self.assertNotIn(b"TRAILING_BYTES", cleaned_jpg)
+        with Image.open(io.BytesIO(raw_jpg)) as orig_im, Image.open(io.BytesIO(cleaned_jpg)) as stripped_im:
+            self.assertEqual(orig_im.tobytes(), stripped_im.tobytes())
+            self.assertEqual(stripped_im.getexif().get(0x0112), 6)
+            self.assertNotIn(0x010F, stripped_im.getexif())
+
+        # Lossy WebP with EXIF + trailing bytes preserves pixels bit-exact
+        webp_buf = io.BytesIO()
+        im.save(webp_buf, format="WEBP", quality=80, exif=exif.tobytes())
+        raw_webp = webp_buf.getvalue() + b"TRAILING_WEBP"
+        clean_webp_file, _, _, _ = prepare_raw_upload(SimpleUploadedFile("lossy.webp", raw_webp, content_type="image/webp"))
+        cleaned_webp = clean_webp_file.read()
+        self.assertNotIn(b"SecretPhoneMake", cleaned_webp)
+        self.assertNotIn(b"TRAILING_WEBP", cleaned_webp)
+        with Image.open(io.BytesIO(raw_webp)) as orig_w, Image.open(io.BytesIO(cleaned_webp)) as stripped_w:
+            self.assertEqual(orig_w.tobytes(), stripped_w.tobytes())
+
+        # Animated WebP with EXIF strips metadata while preserving all frames
+        f1 = Image.new("RGB", (16, 16), (255, 0, 0))
+        f2 = Image.new("RGB", (16, 16), (0, 255, 0))
+        anim_buf = io.BytesIO()
+        f1.save(anim_buf, format="WEBP", save_all=True, append_images=[f2], duration=100, loop=0, exif=exif.tobytes())
+        raw_anim = anim_buf.getvalue()
+        self.assertIn(b"SecretPhoneMake", raw_anim)
+        clean_anim_file, _, _, _ = prepare_raw_upload(SimpleUploadedFile("anim.webp", raw_anim, content_type="image/webp"))
+        cleaned_anim = clean_anim_file.read()
+        self.assertNotIn(b"SecretPhoneMake", cleaned_anim)
+        with Image.open(io.BytesIO(cleaned_anim)) as stripped_anim:
+            self.assertTrue(stripped_anim.is_animated)
+            self.assertEqual(stripped_anim.n_frames, 2)
+
+    def test_email_mailto_and_sage_rendering(self):
+        thread, op, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.96")
+        op.email = "alice@example.com"
+        op.save(update_fields=["email"])
+
+        sage_reply = Post.objects.create(
+            board=self.board_a,
+            thread=thread,
+            post_num=201,
+            name="Bob",
+            email="sage",
+            content="saging this thread",
+            ip_hash="h",
+        )
+        noko_reply = Post.objects.create(
+            board=self.board_a,
+            thread=thread,
+            post_num=202,
+            name="Charlie",
+            email="noko",
+            content="normal noko",
+            ip_hash="h",
+        )
+        weird_reply = Post.objects.create(
+            board=self.board_a,
+            thread=thread,
+            post_num=203,
+            name="Eve",
+            email="javascript:alert(1)\r\n",
+            content="sanitized email test",
+            ip_hash="h",
+        )
+        self.assertEqual(noko_reply.safe_email_href, "")
+        self.assertTrue(weird_reply.safe_email_href.startswith("mailto:"))
+        self.assertNotIn("\r", weird_reply.safe_email_href)
+        self.assertNotIn("\n", weird_reply.safe_email_href)
+
+        resp = self.client.get(reverse("board:thread", args=[self.board_a.uri, thread.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, 'href="mailto:alice@example.com"')
+        self.assertContains(resp, 'href="mailto:sage"')
+        self.assertContains(resp, '<span class="post-sage"')
+        self.assertNotContains(resp, 'href="mailto:noko"')
+
+    def test_error_templates_favicon_and_robots(self):
+        from django.template.loader import render_to_string
+
+        fav_resp = self.client.get("/favicon.ico")
+        self.assertEqual(fav_resp.status_code, 200)
+        self.assertEqual(fav_resp["Content-Type"], "image/x-icon")
+        self.assertGreater(len(fav_resp.content), 0)
+
+        robots_resp = self.client.get("/robots.txt")
+        self.assertEqual(robots_resp.status_code, 200)
+        self.assertIn("text/plain", robots_resp["Content-Type"])
+        self.assertIn("Disallow: /admin/", robots_resp.content.decode())
+        self.assertIn("Disallow: /*/mod/", robots_resp.content.decode())
+
+        # Verify all three custom error templates render cleanly
+        self.assertIn("404 - Not Found", render_to_string("404.html"))
+        self.assertIn("403 - Forbidden", render_to_string("403.html"))
+        self.assertIn("500 - Internal Server Error", render_to_string("500.html"))
+
+        # Nonexistent board triggers 404
+        r404 = self.client.get("/nonexistent-board/")
+        self.assertEqual(r404.status_code, 404)
+
+    def test_archive_pagination_and_board_search(self):
+        # Create 3 archived threads to test archive pagination with page size 2
+        for i in range(3):
+            t = Thread.objects.create(
+                board=self.board_a,
+                is_archived=True,
+                archived_at=timezone.now() - timedelta(minutes=i),
+                post_count=1,
+            )
+            Post.objects.create(
+                board=self.board_a,
+                thread=t,
+                post_num=300 + i,
+                is_op=True,
+                subject=f"Archived Topic {i}",
+                content=f"UniqueArchivedNeedle {i}",
+                ip_hash="h",
+            )
+
+        with patch("board.views.ARCHIVE_THREADS_PER_PAGE", 2):
+            p1 = self.client.get(reverse("board:archive", args=[self.board_a.uri]))
+            self.assertEqual(p1.status_code, 200)
+            self.assertContains(p1, "Archived Topic 0")
+            self.assertContains(p1, "Archived Topic 1")
+            self.assertNotContains(p1, "Archived Topic 2")
+            self.assertContains(p1, "?page=2")
+
+            p2 = self.client.get(f"{reverse('board:archive', args=[self.board_a.uri])}?page=2")
+            self.assertEqual(p2.status_code, 200)
+            self.assertContains(p2, "Archived Topic 2")
+
+            p3 = self.client.get(f"{reverse('board:archive', args=[self.board_a.uri])}?page=3")
+            self.assertEqual(p3.status_code, 404)
+
+        # Board search across replies, filenames, and optional archived threads
+        thread, _, reply = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.97")
+        reply.content = "FindableReplyKeyword in body"
+        reply.save(update_fields=["content"])
+
+        search_url = reverse("board:search", args=[self.board_a.uri])
+
+        # Too short query
+        r_short = self.client.get(f"{search_url}?q=a")
+        self.assertEqual(r_short.status_code, 200)
+        self.assertContains(r_short, "at least 2 characters")
+
+        # Reply content match
+        r_hit = self.client.get(f"{search_url}?q=FindableReplyKeyword")
+        self.assertEqual(r_hit.status_code, 200)
+        self.assertContains(r_hit, "FindableReplyKeyword")
+        self.assertContains(r_hit, f"/{self.board_a.uri}/res/{thread.id}/#p{reply.post_num}")
+
+        # Archived threads excluded by default, included when include_archived=1
+        r_arch_off = self.client.get(f"{search_url}?q=UniqueArchivedNeedle")
+        self.assertEqual(r_arch_off.status_code, 200)
+        self.assertNotContains(r_arch_off, "Archived Topic 0")
+
+        r_arch_on = self.client.get(f"{search_url}?q=UniqueArchivedNeedle&include_archived=1")
+        self.assertEqual(r_arch_on.status_code, 200)
+        self.assertContains(r_arch_on, "Archived Topic 0")
+
+        # Out-of-range search page returns 404
+        r_oob = self.client.get(f"{search_url}?q=FindableReplyKeyword&page=5")
+        self.assertEqual(r_oob.status_code, 404)

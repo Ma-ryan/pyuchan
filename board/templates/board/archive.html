@@ -12,6 +12,7 @@
 <div class="nav-links">
     [<a href="{% url 'board:index' board.uri %}">Return</a>]
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
 </div>
 
 <hr>
@@ -54,8 +55,27 @@
 
 <hr>
 
+{% if page_obj and page_obj.paginator.num_pages > 1 %}
+<div class="pagelist" style="margin: 10px 0;">
+    {% if page_obj.has_previous %}
+        [<a href="?page={{ page_obj.previous_page_number }}">Previous</a>]
+    {% endif %}
+    {% for p in page_obj.paginator.page_range %}
+        {% if p == page_obj.number %}
+            <strong>[{{ p }}]</strong>
+        {% else %}
+            [<a href="?page={{ p }}">{{ p }}</a>]
+        {% endif %}
+    {% endfor %}
+    {% if page_obj.has_next %}
+        [<a href="?page={{ page_obj.next_page_number }}">Next</a>]
+    {% endif %}
+</div>
+{% endif %}
+
 <div class="nav-links">
     [<a href="{% url 'board:index' board.uri %}">Return</a>]
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
 </div>
 {% endblock %}

@@ -1,6 +1,7 @@
 from datetime import timedelta
 from functools import wraps
 import ipaddress
+import os
 
 from django.conf import settings
 from django.contrib import messages
@@ -25,10 +26,12 @@ from .captcha import (
     is_captcha_required,
 )
 from .conf import (
+    ARCHIVE_THREADS_PER_PAGE,
     CLIENT_IP_HEADER,
     DEFAULT_BAN_DURATION_DAYS,
     MAX_BAN_DURATION_DAYS,
     MAX_THREAD_UPDATES_BATCH,
+    SEARCH_RESULTS_PER_PAGE,
     THREADS_PER_PAGE,
     ARCHIVE_RETENTION_DAYS,
     REPORTS_PER_WINDOW,
@@ -170,6 +173,28 @@ def get_safe_redirect(request, fallback_url: str):
     return redirect(fallback_url)
 
 
+def favicon_view(request):
+    icon_path = os.path.join(settings.BASE_DIR, 'board', 'static', 'board', 'img', 'favicon.ico')
+    if not os.path.isfile(icon_path):
+        raise Http404("Favicon not found.")
+    with open(icon_path, 'rb') as fh:
+        resp = HttpResponse(fh.read(), content_type='image/x-icon')
+    resp['Cache-Control'] = 'public, max-age=604800'
+    return resp
+
+
+def robots_txt(request):
+    lines = [
+        "User-agent: *",
+        "Disallow: /admin/",
+        "Disallow: /captcha/",
+        "Disallow: /*/mod/",
+        "Disallow: /*/delete/",
+        "Disallow: /*/report/",
+    ]
+    return HttpResponse("\n".join(lines) + "\n", content_type="text/plain; charset=utf-8")
+
+
 def root_index(request):
     first_board = Board.objects.order_by('uri').first()
     if first_board:
@@ -224,14 +249,31 @@ def mod_notice_post(request, uri):
 def archive_view(request, uri):
     board = get_object_or_404(Board, uri=uri)
 
-    archived_threads = list(
+    archived_qs = (
         Thread.objects.filter(board=board, is_archived=True)
         .annotate(
             image_replies_count=Count('posts', filter=Q(posts__is_op=False, posts__image__isnull=False) & ~Q(posts__image=""))
         )
-        .order_by('-archived_at')
+        .order_by('-archived_at', '-id')
     )
 
+    raw_page = request.GET.get('page', '1')
+    try:
+        page_num = int(raw_page)
+    except (ValueError, TypeError):
+        page_num = 1
+    if page_num < 1:
+        raise Http404("Page does not exist.")
+
+    paginator = Paginator(archived_qs, ARCHIVE_THREADS_PER_PAGE)
+    try:
+        page_obj = paginator.page(page_num)
+    except EmptyPage:
+        if page_num > 1:
+            raise Http404("Page does not exist.")
+        page_obj = paginator.page(1)
+
+    archived_threads = list(page_obj)
     thread_ids = [t.id for t in archived_threads]
 
     op_map = {}
@@ -257,7 +299,83 @@ def archive_view(request, uri):
     return render(request, 'board/archive.html', {
         'board': board,
         'archive_rows': archive_rows,
+        'page_obj': page_obj,
         'ARCHIVE_RETENTION_DAYS': ARCHIVE_RETENTION_DAYS,
+    })
+
+
+def board_search(request, uri):
+    board = get_object_or_404(Board, uri=uri)
+    query = request.GET.get('q', '').strip()[:100]
+    include_archived = request.GET.get('include_archived') == '1'
+
+    search_results = []
+    page_obj = None
+    total_count = 0
+    error_msg = ""
+
+    if query:
+        if len(query) < 2:
+            error_msg = "Please enter at least 2 characters to search."
+        else:
+            qs = Post.objects.filter(board=board).select_related('thread')
+            if not include_archived:
+                qs = qs.filter(thread__is_archived=False)
+
+            qs = qs.filter(
+                Q(subject__icontains=query)
+                | Q(content__icontains=query)
+                | Q(name__icontains=query)
+                | Q(tripcode__icontains=query)
+                | Q(file_name__icontains=query)
+            ).order_by('-created_at', '-post_num')
+
+            raw_page = request.GET.get('page', '1')
+            try:
+                page_num = int(raw_page)
+            except (ValueError, TypeError):
+                page_num = 1
+            if page_num < 1:
+                raise Http404("Page does not exist.")
+
+            paginator = Paginator(qs, SEARCH_RESULTS_PER_PAGE)
+            try:
+                page_obj = paginator.page(page_num)
+            except EmptyPage:
+                if page_num > 1:
+                    raise Http404("Page does not exist.")
+                page_obj = paginator.page(1)
+
+            total_count = paginator.count
+            page_posts = list(page_obj)
+            local_map, cross_map, valid_boards = build_quote_resolver_map(page_posts, uri)
+
+            thread_ids = {p.thread_id for p in page_posts}
+            op_num_by_thread = dict(
+                Post.objects.filter(thread_id__in=thread_ids, is_op=True).values_list('thread_id', 'post_num')
+            ) if thread_ids else {}
+
+            for p in page_posts:
+                search_results.append({
+                    'post': p,
+                    'content': parse_post_content(
+                        p.content,
+                        board_uri=uri,
+                        op_post_num=op_num_by_thread.get(p.thread_id),
+                        local_map=local_map,
+                        cross_map=cross_map,
+                        valid_boards=valid_boards,
+                    ),
+                })
+
+    return render(request, 'board/search.html', {
+        'board': board,
+        'query': query,
+        'include_archived': include_archived,
+        'search_results': search_results,
+        'page_obj': page_obj,
+        'total_count': total_count,
+        'error_msg': error_msg,
     })
 
 

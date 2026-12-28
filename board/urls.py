@@ -15,6 +15,7 @@ urlpatterns = [
     path('<slug:uri>/<int:page>/', views.board_index, name='index_paginated'),
     path('<slug:uri>/catalog/', views.catalog, name='catalog'),
     path('<slug:uri>/archive/', views.archive_view, name='archive'),
+    path('<slug:uri>/search/', views.board_search, name='search'),
     path('<slug:uri>/res/<int:thread_id>/', views.thread_detail, name='thread'),
     path('<slug:uri>/res/<int:thread_id>/updates/', views.thread_updates, name='thread_updates'),
 

@@ -166,6 +166,7 @@
     [<a href="{% url 'board:index' board.uri %}">Return</a>]
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
     [<a href="#bottom">Bottom</a>]
 </div>
 
@@ -217,6 +218,7 @@
                 <input type="checkbox" name="delete_post" value="{{ op_item.post.id }}">
                 {% if op_item.post.subject %}<span class="post-subject">{{ op_item.post.subject }}</span>{% endif %}
 
+                {% if op_item.post.safe_email_href %}<a href="{{ op_item.post.safe_email_href }}" class="post-email">{% endif %}
                 {% if op_item.post.capcode == 'admin' %}
                     <span class="post-name capcode-admin">{{ op_item.post.name }} ## Admin</span>
                 {% elif op_item.post.capcode == 'mod' %}
@@ -224,8 +226,9 @@
                 {% else %}
                     <span class="post-name">{{ op_item.post.name }}</span>
                 {% endif %}
-
                 {% if op_item.post.tripcode %}<span class="post-tripcode">{{ op_item.post.tripcode }}</span>{% endif %}
+                {% if op_item.post.safe_email_href %}</a>{% endif %}
+                {% if op_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                 {{ op_item.post.created_at|post_date }}
                 <a href="?quote={{ op_item.post.post_num }}#post-box" class="post-num" data-num="{{ op_item.post.post_num }}">No. {{ op_item.post.post_num }}</a>
 
@@ -287,6 +290,7 @@
             [<a href="{% url 'board:index' board.uri %}">Return</a>]
             [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
             [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+            [<a href="{% url 'board:search' board.uri %}">Search</a>]
             [<a href="#">Top</a>]
         </div>
 
@@ -327,6 +331,7 @@
     [<a href="{% url 'board:index' board.uri %}">Return</a>]
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
     [<a href="#">Top</a>]
 </div>
 

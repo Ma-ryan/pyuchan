@@ -1,0 +1,109 @@
+{% extends 'board/base.html' %}
+{% load static board_tags %}
+
+{% block title %}/{{ board.uri }}/ - Search{% endblock %}
+
+{% block content %}
+<div class="board-header">
+    <div class="board-title">/{{ board.uri }}/ - Search</div>
+    {% if board.subtitle %}<div class="board-subtitle">{{ board.subtitle }}</div>{% endif %}
+</div>
+
+<hr>
+
+<div class="nav-links">
+    [<a href="{% url 'board:index' board.uri %}">Return</a>]
+    [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+    [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+</div>
+
+<hr>
+
+<form method="get" action="{% url 'board:search' board.uri %}" class="catalog-toolbar">
+    <label>Query:
+        <input type="text" name="q" value="{{ query }}" size="32" maxlength="100" placeholder="Search posts, subjects, names, filenames...">
+    </label>
+    <label style="margin-right: 10px;">
+        <input type="checkbox" name="include_archived" value="1" {% if include_archived %}checked{% endif %}> Include archived
+    </label>
+    <input type="submit" value="Search">
+</form>
+
+{% if error_msg %}
+    <div style="color: #af0a0f; font-weight: bold; margin: 10px 0;">{{ error_msg }}</div>
+{% elif query %}
+    <div style="font-size: 9pt; color: #555; margin: 8px 0 12px 0;">
+        Found <strong>{{ total_count }}</strong> matching post{{ total_count|pluralize }} for "<strong>{{ query }}</strong>".
+    </div>
+
+    {% for item in search_results %}
+        <div class="reply-container" style="margin-left: 0; margin-bottom: 10px;">
+            <div class="reply" style="width: 100%; max-width: 900px;">
+                <div class="reply-meta">
+                    {% if item.post.subject %}<span class="post-subject">{{ item.post.subject }}</span>{% endif %}
+                    {% if item.post.safe_email_href %}<a href="{{ item.post.safe_email_href }}" class="post-email">{% endif %}
+                    {% if item.post.capcode == 'admin' %}
+                        <span class="post-name capcode-admin">{{ item.post.name }} ## Admin</span>
+                    {% elif item.post.capcode == 'mod' %}
+                        <span class="post-name capcode-mod">{{ item.post.name }} ## Mod</span>
+                    {% else %}
+                        <span class="post-name">{{ item.post.name }}</span>
+                    {% endif %}
+                    {% if item.post.tripcode %}<span class="post-tripcode">{{ item.post.tripcode }}</span>{% endif %}
+                    {% if item.post.safe_email_href %}</a>{% endif %}
+                    {% if item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
+                    {{ item.post.created_at|post_date }}
+                    <a href="{% url 'board:thread' board.uri item.post.thread_id %}#p{{ item.post.post_num }}" class="post-num">No. {{ item.post.post_num }}</a>
+                    {% if item.post.is_op %}<strong>[OP]</strong>{% endif %}
+                    {% if item.post.thread.is_archived %}<strong>[Archived]</strong>{% endif %}
+                    [<a href="{% url 'board:thread' board.uri item.post.thread_id %}#p{{ item.post.post_num }}">View in Thread</a>]
+                </div>
+
+                {% if item.post.image %}
+                    <div class="file-info">
+                        File: <a href="{{ item.post.image.url }}" target="_blank">{{ item.post.file_name }}</a>
+                        ({{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %})
+                    </div>
+                    <div class="reply-media">
+                        <a href="{% url 'board:thread' board.uri item.post.thread_id %}#p{{ item.post.post_num }}">
+                            <img src="{{ item.post.thumbnail_url }}" alt="No. {{ item.post.post_num }}" {% if item.post.is_non_image %}class="file-icon"{% endif %} style="max-width: 125px; max-height: 125px;">
+                        </a>
+                    </div>
+                {% endif %}
+
+                <div class="post-content">
+                    {{ item.content|safe }}
+                </div>
+            </div>
+        </div>
+    {% empty %}
+        <p style="padding: 10px 0; color: #666;">No posts matched your search.</p>
+    {% endfor %}
+
+    {% if page_obj and page_obj.paginator.num_pages > 1 %}
+        <div class="pagelist" style="margin: 12px 0;">
+            {% if page_obj.has_previous %}
+                [<a href="?q={{ query|urlencode }}{% if include_archived %}&amp;include_archived=1{% endif %}&amp;page={{ page_obj.previous_page_number }}">Previous</a>]
+            {% endif %}
+            {% for p in page_obj.paginator.page_range %}
+                {% if p == page_obj.number %}
+                    <strong>[{{ p }}]</strong>
+                {% else %}
+                    [<a href="?q={{ query|urlencode }}{% if include_archived %}&amp;include_archived=1{% endif %}&amp;page={{ p }}">{{ p }}</a>]
+                {% endif %}
+            {% endfor %}
+            {% if page_obj.has_next %}
+                [<a href="?q={{ query|urlencode }}{% if include_archived %}&amp;include_archived=1{% endif %}&amp;page={{ page_obj.next_page_number }}">Next</a>]
+            {% endif %}
+        </div>
+    {% endif %}
+{% endif %}
+
+<hr>
+
+<div class="nav-links">
+    [<a href="{% url 'board:index' board.uri %}">Return</a>]
+    [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+    [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+</div>
+{% endblock %}

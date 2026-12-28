@@ -1,4 +1,5 @@
 import os
+from urllib.parse import quote
 from django.db import models
 from django.utils import timezone
 from django.conf import settings
@@ -208,6 +209,17 @@ class Post(models.Model):
             models.Index(fields=['ip_hash', 'created_at']),
             models.Index(fields=['board', 'created_at']),
         ]
+
+    @property
+    def is_sage(self) -> bool:
+        return (self.email or "").strip().lower() == "sage"
+
+    @property
+    def safe_email_href(self) -> str:
+        cleaned = (self.email or "").replace("\r", "").replace("\n", "").strip()
+        if not cleaned or cleaned.lower() == "noko":
+            return ""
+        return f"mailto:{quote(cleaned, safe='@.+_-')}"
 
     @property
     def file_ext(self) -> str:

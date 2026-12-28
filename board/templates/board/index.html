@@ -121,6 +121,7 @@
 <div class="nav-links" style="margin: 4px 0 10px 0; font-size: 9pt;">
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
     [<a href="#bottom">Bottom</a>]
 </div>
 
@@ -172,6 +173,7 @@
                     <input type="checkbox" name="delete_post" value="{{ item.op.id }}">
                     {% if item.op.subject %}<span class="post-subject">{{ item.op.subject }}</span>{% endif %}
 
+                    {% if item.op.safe_email_href %}<a href="{{ item.op.safe_email_href }}" class="post-email">{% endif %}
                     {% if item.op.capcode == 'admin' %}
                         <span class="post-name capcode-admin">{{ item.op.name }} ## Admin</span>
                     {% elif item.op.capcode == 'mod' %}
@@ -179,8 +181,9 @@
                     {% else %}
                         <span class="post-name">{{ item.op.name }}</span>
                     {% endif %}
-
                     {% if item.op.tripcode %}<span class="post-tripcode">{{ item.op.tripcode }}</span>{% endif %}
+                    {% if item.op.safe_email_href %}</a>{% endif %}
+                    {% if item.op.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                     {{ item.op.created_at|post_date }}
                     <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num">No. {{ item.op.post_num }}</a>
                     [<a href="{% url 'board:thread' board.uri item.thread.id %}">Reply</a>]
@@ -280,6 +283,7 @@
 <div class="nav-links page-bottom-nav" id="bottom">
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
     [<a href="#">Top</a>]
 </div>
 

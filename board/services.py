@@ -22,7 +22,6 @@ from .conf import (
     ALLOWED_IMAGE_EXTENSIONS,
     ALLOW_EMPTY_COMMENT_WITH_FILE,
     IP_HASH_SECRET,
-    JPEG_QUALITY,
     MAX_BODY_LENGTH,
     MAX_CROSS_MENTIONS_PER_POST,
     MAX_FILE_SIZE,
@@ -34,9 +33,9 @@ from .conf import (
     MAX_THREAD_POSTS,
     ENABLE_ARCHIVE,
     ARCHIVE_RETENTION_DAYS,
-    WEBP_QUALITY,
 )
 from .dnsbl import check_ip_reputation, ProxyBlockedException
+from .image_meta import strip_jpeg_metadata, strip_webp_metadata
 from .jxl import strip_jxl_metadata
 from .models import Ban, Board, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
@@ -480,31 +479,19 @@ def delete_post_or_file(post_id: int, password: str, file_only: bool = False, bo
 
 # --- Media Ingestion ---
 
-def _is_lossless_webp(raw_data: bytes) -> bool:
-    """Checks RIFF chunks for a lossless VP8L bitstream."""
-    if len(raw_data) < 12 or raw_data[:4] != b'RIFF' or raw_data[8:12] != b'WEBP':
-        return False
-    pos = 12
-    total = len(raw_data)
-    while pos + 8 <= total:
-        fourcc = raw_data[pos:pos + 4]
-        chunk_size = int.from_bytes(raw_data[pos + 4:pos + 8], 'little')
-        if fourcc == b'VP8L':
-            return True
-        if fourcc == b'VP8 ':
-            return False
-        pos += 8 + chunk_size + (chunk_size & 1)
-    return False
-
-
 def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
     """
-    Strips EXIF/GPS/XMP metadata from uploaded static images.
-    - JPEG XL (.jxl): losslessly strips container metadata boxes without
-      re-encoding image pixels (bare codestreams are preserved byte-for-byte).
-    - PNG (.png) & lossless WebP (VP8L): re-encoded losslessly without metadata.
-    - JPEG (.jpg/.jpeg) & lossy WebP: re-encoded via Pillow without metadata.
-    - Animated GIF/WebP: preserved untouched to avoid breaking frames.
+    Losslessly strips EXIF/GPS/XMP/IPTC/comment metadata from uploaded images
+    without lossy pixel re-encoding:
+    - JPEG (.jpg/.jpeg): lossless marker segment stripping (retains only a
+      minimal orientation tag if orientation != 1).
+    - WebP (.webp): lossless RIFF EXIF/XMP chunk stripping (supports lossy,
+      lossless VP8L, and animated WebP).
+    - JPEG XL (.jxl): lossless ISOBMFF container box stripping (bare
+      codestreams preserved byte-for-byte).
+    - PNG (.png): lossless re-encode dropping ancillary text/EXIF chunks
+      (animated APNG preserved untouched).
+    - GIF (.gif): preserved untouched.
     """
     if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.jxl'):
         return raw_data
@@ -516,25 +503,25 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
                 img.verify()
             return stripped
 
+        if ext in ('.jpg', '.jpeg'):
+            stripped = strip_jpeg_metadata(raw_data)
+            with Image.open(io.BytesIO(stripped)) as img:
+                img.verify()
+            return stripped
+
+        if ext == '.webp':
+            stripped = strip_webp_metadata(raw_data)
+            with Image.open(io.BytesIO(stripped)) as img:
+                img.verify()
+            return stripped
+
+        # PNG: lossless save drops eXIf/tEXt/iTXt/zTXt chunks cleanly
         with Image.open(io.BytesIO(raw_data)) as img:
             if getattr(img, 'is_animated', False):
                 return raw_data
             img = ImageOps.exif_transpose(img)
             out = io.BytesIO()
-            if ext in ('.jpg', '.jpeg'):
-                if img.mode not in ('RGB', 'L'):
-                    img = img.convert('RGB')
-                img.save(out, format='JPEG', quality=JPEG_QUALITY, optimize=True)
-            elif ext == '.png':
-                img.save(out, format='PNG', optimize=True)
-            elif ext == '.webp':
-                if img.mode not in ('RGB', 'RGBA'):
-                    has_alpha = img.mode == 'LA' or 'transparency' in img.info
-                    img = img.convert('RGBA' if has_alpha else 'RGB')
-                if _is_lossless_webp(raw_data):
-                    img.save(out, format='WEBP', lossless=True)
-                else:
-                    img.save(out, format='WEBP', quality=WEBP_QUALITY)
+            img.save(out, format='PNG', optimize=True)
             return out.getvalue()
     except Exception:
         raise ValidationError("The uploaded file is not a valid or supported image.")

@@ -283,6 +283,27 @@ hr {
     font-weight: normal;
 }
 
+.post-email {
+    text-decoration: underline;
+    color: var(--link-color);
+}
+
+.post-email .post-name:not(.capcode-admin):not(.capcode-mod),
+.post-email .post-tripcode {
+    color: var(--link-color);
+}
+
+.post-email:hover .post-name:not(.capcode-admin):not(.capcode-mod),
+.post-email:hover .post-tripcode {
+    color: var(--link-hover);
+}
+
+.post-sage {
+    font-size: 8pt;
+    color: #af0a0f;
+    margin-right: 3px;
+}
+
 .post-date {
     color: var(--text-color);
     margin-right: 3px;

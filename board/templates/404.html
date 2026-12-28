@@ -1,0 +1,19 @@
+{% extends 'board/base.html' %}
+
+{% block title %}404 Not Found - pyuchan{% endblock %}
+
+{% block content %}
+<div class="board-header">
+    <div class="board-title">404 - Not Found</div>
+</div>
+
+<hr>
+
+<div style="max-width: 560px; margin: 30px auto; background: var(--reply-bg); border: 1px solid var(--reply-border); padding: 16px; text-align: center;">
+    <p style="font-weight: bold; margin-top: 0;">The board, thread, or page you requested could not be found.</p>
+    <p style="font-size: 9pt; color: #555;">It may have been deleted, pruned, or moved to another board.</p>
+    <div style="margin-top: 14px;">
+        [<a href="/">Return Home</a>]
+    </div>
+</div>
+{% endblock %}
