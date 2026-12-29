@@ -16,7 +16,7 @@
     <title>{% block title %}/{{ board.uri }}/ - {{ board.title }}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
     <!-- Dynamic Style Selector: Checks cookie, defaults to Burichan (Yotsuba B) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=27">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=28">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -24,22 +24,37 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (style === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=27';
+                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                link.href = baseUrl + cssFile + '?v=28';
             }
         })();
     </script>
 </head>
 <body>
     <!-- Top Global Board Strip -->
-    <div class="board-nav-strip">
-        [ <a href="/">home</a> ]
-        {% if all_boards %}
-            [
-            {% for b in all_boards %}
-                <a href="{% url 'board:index' b.uri %}" title="{{ b.title }}">{{ b.uri }}</a>{% if not forloop.last %} / {% endif %}
-            {% endfor %}
-            ]
-        {% endif %}
+    <div class="board-nav-strip" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
+        <div>
+            [ <a href="/">home</a> ]
+            {% if all_boards %}
+                [
+                {% for b in all_boards %}
+                    <a href="{% url 'board:index' b.uri %}" title="{{ b.title }}">{{ b.uri }}</a>{% if not forloop.last %} / {% endif %}
+                {% endfor %}
+                ]
+            {% endif %}
+        </div>
+        <div style="font-size: 8.5pt;">
+            [ <a href="javascript:void(0);" id="watcher-toggle-btn">Watcher (<span id="watcher-count">0</span>)</a> ]
+        </div>
+    </div>
+
+    <!-- Thread Watcher Panel -->
+    <div id="watcher-panel">
+        <div id="watcher-header">
+            <span>Thread Watcher</span>
+            <a href="javascript:void(0);" id="watcher-close-btn" style="font-weight: bold;">&times;</a>
+        </div>
+        <ul id="watcher-list"></ul>
     </div>
 
     <!-- Global Flash Status Messages -->
@@ -124,21 +139,23 @@
         }
     </script>
     <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
-    <script src="{% static 'board/js/backlinks.js' %}?v=5"></script>
+    <script src="{% static 'board/js/backlinks.js' %}?v=6"></script>
     <script src="{% static 'board/js/image_expansion.js' %}?v=3"></script>
-    <script src="{% static 'board/js/quick_reply.js' %}?v=7"></script>
-    <script src="{% static 'board/js/thread_updater.js' %}?v=3"></script>
+    <script src="{% static 'board/js/quick_reply.js' %}?v=8"></script>
+    <script src="{% static 'board/js/thread_updater.js' %}?v=4"></script>
+    <script src="{% static 'board/js/board_qol.js' %}?v=1"></script>
     <script>
         function changeBoardStyle(styleName) {
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleName === 'futaba' ? 'futaba.css' : 'burichan.css') + '?v=27';
+                var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                link.href = baseUrl + cssFile + '?v=28';
             }
             document.cookie = 'pyuchan_style=' + encodeURIComponent(styleName) + '; path=/; max-age=31536000; SameSite=Lax';
 
-            // Sync all dropdowns on the page
-            document.querySelectorAll('#style-selector').forEach(function(el) {
+            // Sync all style dropdowns on the page
+            document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
                 el.value = styleName;
             });
         }
@@ -147,7 +164,10 @@
         document.addEventListener('DOMContentLoaded', function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
             var activeStyle = m ? decodeURIComponent(m[1]) : 'burichan';
-            document.querySelectorAll('#style-selector').forEach(function(el) {
+            if (activeStyle !== 'futaba' && activeStyle !== 'tomorrow') {
+                activeStyle = 'burichan';
+            }
+            document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
                 el.value = activeStyle;
             });
         });

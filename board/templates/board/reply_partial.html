@@ -2,6 +2,7 @@
 <div class="reply-container" id="p{{ item.post.post_num }}">
     <div class="reply">
         <div class="reply-meta">
+            <a href="javascript:void(0);" class="qol-btn hide-post-btn" data-hide-type="post" data-hide-key="{{ board.uri }}:p{{ item.post.post_num }}" data-hide-label="Post No. {{ item.post.post_num }}" title="Hide post">[−]</a>
             <input type="checkbox" name="delete_post" value="{{ item.post.id }}">
             {% if item.post.subject %}<span class="post-subject">{{ item.post.subject }}</span>{% endif %}
 
@@ -50,7 +51,7 @@
         {% if item.post.image %}
             <div class="file-info">
                 File: <a href="{{ item.post.image.url }}" target="_blank">{{ item.post.file_name }}</a>
-                ({{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %})
+                ({{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %}{% if item.post.formatted_duration %}, {{ item.post.formatted_duration }}{% endif %})
                 {% if item.post.is_spoiler %}
                     <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
                 {% endif %}
@@ -63,7 +64,8 @@
                         </summary>
                         <div>
                             <span class="close-video-btn">[Close Video]</span>
-                            <video controls class="inline-video">
+                            <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                            <video controls loop class="inline-video">
                                 <source src="{{ item.post.image.url }}">
                             </video>
                         </div>
@@ -74,6 +76,9 @@
                     </a>
                 {% endif %}
             </div>
+            {% if item.post.is_playable_audio %}
+                <audio controls preload="none" class="inline-audio" src="{{ item.post.image.url }}"></audio>
+            {% endif %}
         {% elif item.post.is_file_deleted %}
             <div class="file-info">
                 <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>

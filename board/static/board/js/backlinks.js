@@ -126,4 +126,15 @@ document.addEventListener('DOMContentLoaded', () => {
         if (v) { v.pause(); v.currentTime = 0; }
         details.removeAttribute('open');
     });
+
+    // Inline Video Loop Toggle
+    document.addEventListener('change', (e) => {
+        const toggle = e.target.closest('.video-loop-toggle');
+        if (!toggle) return;
+        const details = toggle.closest('details');
+        const v = details && details.querySelector('video');
+        if (v) {
+            v.loop = toggle.checked;
+        }
+    });
 });

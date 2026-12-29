@@ -73,9 +73,18 @@
 </div>
 {% endif %}
 
-<div class="nav-links">
-    [<a href="{% url 'board:index' board.uri %}">Return</a>]
-    [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
-    [<a href="{% url 'board:search' board.uri %}">Search</a>]
+<div class="nav-links" style="display: flex; justify-content: space-between; align-items: center;">
+    <div>
+        [<a href="{% url 'board:index' board.uri %}">Return</a>]
+        [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+        [<a href="{% url 'board:search' board.uri %}">Search</a>]
+    </div>
+    <label style="font-size: 8.5pt;">Style:
+        <select class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+            <option value="burichan">Yotsuba B</option>
+            <option value="futaba">Yotsuba</option>
+            <option value="tomorrow">Tomorrow (Dark)</option>
+        </select>
+    </label>
 </div>
 {% endblock %}

@@ -10,6 +10,69 @@ document.addEventListener('DOMContentLoaded', () => {
     let countdown = 10;
     let timerInterval = null;
     let isFetching = false;
+    let unreadCount = 0;
+    const baseTitle = document.title;
+
+    function updateDocumentTitle() {
+        document.title = unreadCount > 0 ? `(${unreadCount}) ${baseTitle}` : baseTitle;
+    }
+
+    function clearUnread() {
+        if (unreadCount > 0) {
+            unreadCount = 0;
+            updateDocumentTitle();
+        }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) clearUnread();
+    });
+    window.addEventListener('focus', clearUnread);
+
+    function injectBacklinksForReply(replyContainer) {
+        const replyId = replyContainer.id || '';
+        const newNum = replyId.replace(/^p/, '');
+        if (!newNum || !/^\d+$/.test(newNum)) return;
+
+        const links = replyContainer.querySelectorAll('.post-content a.quotelink');
+        const seenTargets = new Set();
+
+        links.forEach(a => {
+            const href = a.getAttribute('href') || '';
+            if (!href.includes('#p')) return;
+            const [targetPath, targetHash] = href.split('#');
+            if (targetPath && targetPath !== window.location.pathname) return;
+            const targetNum = targetHash.replace(/^p/, '');
+            if (!targetNum || targetNum === newNum || seenTargets.has(targetNum)) return;
+            seenTargets.add(targetNum);
+
+            const targetPost = document.getElementById('p' + targetNum);
+            if (!targetPost) return;
+
+            const meta = targetPost.querySelector('.op-meta, .reply-meta');
+            if (!meta) return;
+
+            let backlinksSpan = meta.querySelector('.post-backlinks');
+            if (!backlinksSpan) {
+                backlinksSpan = document.createElement('span');
+                backlinksSpan.className = 'post-backlinks';
+                const modControls = meta.querySelector('.mod-controls');
+                if (modControls) {
+                    meta.insertBefore(backlinksSpan, modControls);
+                } else {
+                    meta.appendChild(backlinksSpan);
+                }
+            }
+
+            if (backlinksSpan.querySelector(`a[href="#p${newNum}"]`)) return;
+
+            const bl = document.createElement('a');
+            bl.href = `#p${newNum}`;
+            bl.textContent = `>>${newNum}`;
+            backlinksSpan.appendChild(document.createTextNode(' '));
+            backlinksSpan.appendChild(bl);
+        });
+    }
 
     function getLastPostNum() {
         const posts = document.querySelectorAll('.post-num');
@@ -39,18 +102,31 @@ document.addEventListener('DOMContentLoaded', () => {
                 tempDiv.innerHTML = data.html;
 
                 const newNodes = Array.from(tempDiv.children);
+                let appended = 0;
                 newNodes.forEach(node => {
+                    if (node.id && document.getElementById(node.id)) return;
                     node.querySelector('.reply')?.classList.add('new-reply');
                     threadReplies.appendChild(node);
+                    injectBacklinksForReply(node);
+                    appended++;
                 });
 
                 if (typeof localizeAllTimestamps === 'function') {
                     localizeAllTimestamps(threadReplies);
                 }
 
-                if (notifyCheckbox && notifyCheckbox.checked && Notification.permission === 'granted') {
+                if (typeof window.pyuchanApplyHiding === 'function') {
+                    window.pyuchanApplyHiding(threadReplies);
+                }
+
+                if (appended > 0 && document.hidden) {
+                    unreadCount += appended;
+                    updateDocumentTitle();
+                }
+
+                if (appended > 0 && notifyCheckbox && notifyCheckbox.checked && Notification.permission === 'granted') {
                     new Notification('New reply on pyuchan', {
-                        body: `Received ${data.count} new post(s).`,
+                        body: `Received ${appended} new post(s).`,
                         icon: '/static/board/img/spoiler.png'
                     });
                 }
@@ -83,6 +159,8 @@ document.addEventListener('DOMContentLoaded', () => {
             countdown = 10;
         }
     }
+
+    window.pyuchanFetchUpdates = fetchUpdates;
 
     updateBtn.addEventListener('click', (e) => {
         e.preventDefault();

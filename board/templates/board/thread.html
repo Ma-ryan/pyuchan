@@ -184,7 +184,7 @@
             {% if op_item.post.image %}
                 <div class="file-info">
                     File: <a href="{{ op_item.post.image.url }}" target="_blank">{{ op_item.post.file_name }}</a>
-                    ({{ op_item.post.file_size|filesizeformat }}{% if op_item.post.image_width and op_item.post.image_height %}, {{ op_item.post.image_width }}x{{ op_item.post.image_height }}{% endif %})
+                    ({{ op_item.post.file_size|filesizeformat }}{% if op_item.post.image_width and op_item.post.image_height %}, {{ op_item.post.image_width }}x{{ op_item.post.image_height }}{% endif %}{% if op_item.post.formatted_duration %}, {{ op_item.post.formatted_duration }}{% endif %})
                     {% if op_item.post.is_spoiler %}
                         <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
                     {% endif %}
@@ -197,7 +197,8 @@
                             </summary>
                             <div>
                                 <span class="close-video-btn">[Close Video]</span>
-                                <video controls class="inline-video">
+                                <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                                <video controls loop class="inline-video">
                                     <source src="{{ op_item.post.image.url }}">
                                 </video>
                             </div>
@@ -208,6 +209,9 @@
                         </a>
                     {% endif %}
                 </div>
+                {% if op_item.post.is_playable_audio %}
+                    <audio controls preload="none" class="inline-audio" src="{{ op_item.post.image.url }}"></audio>
+                {% endif %}
             {% elif op_item.post.is_file_deleted %}
                 <div class="file-info">
                     <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>
@@ -231,6 +235,7 @@
                 {% if op_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                 {{ op_item.post.created_at|post_date }}
                 <a href="?quote={{ op_item.post.post_num }}#post-box" class="post-num" data-num="{{ op_item.post.post_num }}">No. {{ op_item.post.post_num }}</a>
+                [<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">Watch</a>]
 
                 {% if thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
                 {% if thread.is_locked %} <strong>[Locked]</strong>{% endif %}
@@ -306,9 +311,10 @@
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
                             <label style="margin-left: 8px;">Style:
-                                <select id="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+                                <select id="style-selector" class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
                                     <option value="burichan">Yotsuba B</option>
                                     <option value="futaba">Yotsuba</option>
+                                    <option value="tomorrow">Tomorrow (Dark)</option>
                                 </select>
                             </label>
                         </td>

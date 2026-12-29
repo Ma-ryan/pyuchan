@@ -92,6 +92,7 @@ def process_post_media_task(post_id: int):
 
             post.image_width = width
             post.image_height = height
+            post.media_duration = round(duration, 2) if duration > 0 else None
 
             # Seek to 1s only if video is long enough; short loops (< 1.5s) capture frame 0
             seek_pos = "00:00:01" if duration >= 1.5 else "00:00:00"
@@ -162,7 +163,7 @@ def process_post_media_task(post_id: int):
                 thumb_filename = f"{post.file_hash[:16]}_thumb{thumb_ext}"
                 post.thumbnail.save(thumb_filename, ContentFile(thumb_io.getvalue()), save=False)
 
-        post.save(update_fields=['thumbnail', 'image_width', 'image_height'])
+        post.save(update_fields=['thumbnail', 'image_width', 'image_height', 'media_duration'])
 
     except Exception:
         # Purge corrupt media on unhandled failure. Route through

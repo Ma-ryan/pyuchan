@@ -839,3 +839,136 @@ details.inline-media[open] summary img {
     font-size: 8pt;
     color: #666;
 }
+
+/* Rich Markup, Inline Audio, Video Loop, QR Status & QoL Controls */
+.post-url {
+    color: var(--link-color);
+    text-decoration: underline;
+    word-break: break-all;
+}
+
+.code-block {
+    background: #f5f7ff;
+    border: 1px solid var(--reply-border);
+    color: #111;
+    font-family: monospace;
+    font-size: 9pt;
+    padding: 6px 8px;
+    margin: 6px 0;
+    overflow-x: auto;
+    max-width: 760px;
+    white-space: pre;
+}
+
+.inline-audio {
+    display: block;
+    margin: 4px 0 6px 20px;
+    height: 30px;
+    max-width: 320px;
+}
+
+details.inline-media:not([open]) .video-loop-label {
+    display: none;
+}
+
+.video-loop-label {
+    font-size: 8pt;
+    margin-left: 8px;
+    color: var(--text-color);
+    user-select: none;
+    cursor: pointer;
+}
+
+#qr-status {
+    font-size: 8pt;
+    margin-top: 4px;
+    min-height: 0;
+}
+
+#qr-status.qr-error {
+    color: #af0a0f;
+    font-weight: bold;
+}
+
+#qr-status.qr-ok {
+    color: #117743;
+    font-weight: bold;
+}
+
+.qol-btn {
+    font-size: 8pt;
+    color: #555;
+    cursor: pointer;
+    margin-left: 3px;
+    text-decoration: none;
+}
+
+.qol-btn:hover {
+    color: var(--link-hover);
+}
+
+.qol-watching {
+    color: #117743 !important;
+    font-weight: bold;
+}
+
+.hidden-placeholder {
+    font-size: 8.5pt;
+    color: #555;
+    background: var(--reply-bg);
+    border: 1px dashed var(--reply-border);
+    padding: 3px 8px;
+    margin: 4px 0;
+    display: inline-block;
+}
+
+#watcher-panel {
+    position: fixed;
+    top: 28px;
+    right: 12px;
+    z-index: 1002;
+    width: 280px;
+    background: var(--reply-bg);
+    border: 1px solid var(--reply-border);
+    box-shadow: 2px 2px 8px rgba(0, 0, 0, 0.3);
+    font-size: 8.5pt;
+    display: none;
+}
+
+#watcher-header {
+    background: var(--form-th-bg);
+    color: #000;
+    font-weight: bold;
+    padding: 4px 8px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-bottom: 1px solid var(--form-border);
+}
+
+#watcher-list {
+    list-style: none;
+    margin: 0;
+    padding: 4px 6px;
+    max-height: 280px;
+    overflow-y: auto;
+}
+
+#watcher-list li {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 2px;
+    border-bottom: 1px solid var(--reply-border);
+}
+
+#watcher-list li:last-child {
+    border-bottom: none;
+}
+
+#watcher-list a {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}

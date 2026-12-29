@@ -955,3 +955,149 @@ class PyuchanSecurityAndBugTests(TestCase):
         # Out-of-range search page returns 404
         r_oob = self.client.get(f"{search_url}?q=FindableReplyKeyword&page=5")
         self.assertEqual(r_oob.status_code, 404)
+
+    # --- 14. Rich Markup, Inline Audio/Video Metadata, AJAX Quick Reply, Theme & QoL ---
+
+    def test_rich_markup_code_bold_italic_and_autolink(self):
+        raw = (
+            "[code]\n"
+            ">not greentext\n"
+            "**not bold** <script>x</script> https://inside.code/a\n"
+            "[/code]\n"
+            "Check **bold text** and [b]bb bold[/b], *italic text* and [i]bb italic[/i], 2 * 3 * 4.\n"
+            "Link: https://example.com/wiki/Foo_(bar)*baz. And not javascript:alert(1)"
+        )
+        out = parse_post_content(raw, board_uri="a")
+        self.assertIn('<pre class="code-block"><code>&gt;not greentext\n**not bold** &lt;script&gt;x&lt;/script&gt; https://inside.code/a</code></pre>', out)
+        self.assertIn("<strong>bold text</strong>", out)
+        self.assertIn("<strong>bb bold</strong>", out)
+        self.assertIn("<em>italic text</em>", out)
+        self.assertIn("<em>bb italic</em>", out)
+        self.assertIn("2 * 3 * 4", out)
+        self.assertIn(
+            '<a class="post-url" href="https://example.com/wiki/Foo_(bar)*baz" target="_blank" rel="noopener noreferrer nofollow">https://example.com/wiki/Foo_(bar)*baz</a>.',
+            out,
+        )
+        self.assertNotIn('href="javascript:', out)
+
+    def test_inline_audio_player_and_video_duration_and_loop(self):
+        mp3_file = SimpleUploadedFile("song.mp3", b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\x00" * 32, content_type="audio/mpeg")
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            audio_op = create_post(board_id=self.board_a.id, content="Audio OP", file=mp3_file, ip="198.51.100.101")
+        self.assertTrue(audio_op.is_playable_audio)
+
+        mod_file = SimpleUploadedFile("track.mod", b"M.K." + b"\x00" * 64, content_type="application/octet-stream")
+        with patch("board.services.process_post_media_task"), patch("board.services.check_ip_reputation"):
+            mod_reply = create_post(
+                board_id=self.board_a.id,
+                thread_id=audio_op.thread.id,
+                content="Tracker reply",
+                file=mod_file,
+                ip="198.51.100.102",
+            )
+        self.assertFalse(mod_reply.is_playable_audio)
+
+        # Video duration formatting and loop toggle rendering
+        vid_post = Post.objects.create(
+            board=self.board_a,
+            thread=audio_op.thread,
+            post_num=405,
+            content="Video reply",
+            ip_hash="h",
+            image=SimpleUploadedFile("vid.webm", b"\x1a\x45\xdf\xa3" + b"\x00" * 16, content_type="video/webm"),
+            file_name="vid.webm",
+            image_width=640,
+            image_height=360,
+            media_duration=125.4,
+        )
+        self.assertEqual(vid_post.formatted_duration, "2:05")
+        vid_post.media_duration = 3665.0
+        self.assertEqual(vid_post.formatted_duration, "1:01:05")
+        vid_post.media_duration = 125.4
+        vid_post.save(update_fields=["media_duration"])
+
+        resp = self.client.get(reverse("board:thread", args=[self.board_a.uri, audio_op.thread.id]))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, '<audio controls preload="none" class="inline-audio"')
+        self.assertContains(resp, "2:05")
+        self.assertContains(resp, 'class="video-loop-toggle"')
+
+    def test_ajax_quick_reply_endpoints_and_errors(self):
+        thread, _, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.110")
+        url = reverse("board:thread", args=[self.board_a.uri, thread.id])
+        ajax_headers = {"HTTP_X_REQUESTED_WITH": "XMLHttpRequest"}
+
+        # Valid AJAX reply -> 201 JSON
+        with patch("board.services.check_ip_reputation"):
+            r_ok = self.client.post(
+                url,
+                {"content": "Posted via AJAX Quick Reply"},
+                REMOTE_ADDR="198.51.100.111",
+                **ajax_headers,
+            )
+        self.assertEqual(r_ok.status_code, 201)
+        data_ok = r_ok.json()
+        self.assertTrue(data_ok["ok"])
+        self.assertEqual(data_ok["thread_id"], thread.id)
+
+        # Validation error -> 400 JSON with error string
+        r_empty = self.client.post(url, {"content": ""}, REMOTE_ADDR="198.51.100.112", **ajax_headers)
+        self.assertEqual(r_empty.status_code, 400)
+        self.assertFalse(r_empty.json()["ok"])
+        self.assertTrue(bool(r_empty.json()["error"]))
+
+        # Banned IP -> 403 JSON
+        Ban.objects.create(ip_hash=hash_ip("198.51.100.113"), board=None, reason="spammer")
+        with patch("board.services.check_ip_reputation"):
+            r_ban = self.client.post(
+                url,
+                {"content": "banned attempt"},
+                REMOTE_ADDR="198.51.100.113",
+                **ajax_headers,
+            )
+        self.assertEqual(r_ban.status_code, 403)
+        self.assertIn("spammer", r_ban.json()["error"])
+
+        # Locked thread -> 400 JSON
+        thread.is_locked = True
+        thread.save(update_fields=["is_locked"])
+        r_lock = self.client.post(url, {"content": "locked attempt"}, REMOTE_ADDR="198.51.100.114", **ajax_headers)
+        self.assertEqual(r_lock.status_code, 400)
+        self.assertFalse(r_lock.json()["ok"])
+
+    def test_index_op_backlinks_inline_expand_and_tomorrow_theme_selectors(self):
+        thread, op, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.120")
+        # Add 6 more replies (total 7 replies -> 2 omitted on index), with reply quoting OP
+        for i in range(6):
+            r = Post.objects.create(
+                board=self.board_a,
+                thread=thread,
+                post_num=500 + i,
+                content=f">>{op.post_num} extra reply {i}",
+                ip_hash="h",
+            )
+            r.mentions.add(op)
+        thread.post_count = 8
+        thread.save(update_fields=["post_count"])
+
+        # Board index renders OP backlinks, Expand button, Watch/Hide controls, and Tomorrow theme
+        idx_resp = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertEqual(idx_resp.status_code, 200)
+        self.assertContains(idx_resp, 'class="expand-thread-btn"')
+        self.assertContains(idx_resp, 'class="qol-btn watch-thread-btn"')
+        self.assertContains(idx_resp, 'class="qol-btn hide-post-btn"')
+        self.assertContains(idx_resp, f'/{self.board_a.uri}/res/{thread.id}/#p500')
+        self.assertContains(idx_resp, '<option value="tomorrow">Tomorrow (Dark)</option>')
+
+        # thread_updates with index=1 returns index-scoped thread quote links
+        upd_resp = self.client.get(f"{reverse('board:thread_updates', args=[self.board_a.uri, thread.id])}?after=0&index=1")
+        self.assertEqual(upd_resp.status_code, 200)
+        upd_data = upd_resp.json()
+        self.assertEqual(upd_data["count"], 7)
+        self.assertIn(f"/{self.board_a.uri}/res/{thread.id}/?quote=500#post-box", upd_data["html"])
+
+        # Tomorrow option present on catalog, archive, and search pages as well
+        for name in ("board:catalog", "board:archive", "board:search"):
+            resp = self.client.get(reverse(name, args=[self.board_a.uri]))
+            self.assertEqual(resp.status_code, 200)
+            self.assertContains(resp, '<option value="tomorrow">Tomorrow (Dark)</option>')

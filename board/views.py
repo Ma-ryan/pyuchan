@@ -429,6 +429,8 @@ def thread_updates(request, uri, thread_id):
     html_payload = ""
     new_last_num = after_post_num
 
+    is_index = request.GET.get('index') == '1'
+
     for p in posts:
         item = {
             'post': p,
@@ -446,6 +448,7 @@ def thread_updates(request, uri, thread_id):
             'item': item,
             'is_staff': is_staff,
             'board': thread.board,
+            'is_index': is_index,
         }, request=request)
         new_last_num = p.post_num
 
@@ -979,7 +982,7 @@ def board_index(request, uri, page=1):
     if thread_ids:
         ops_dict = {
             p.thread_id: p
-            for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+            for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True).prefetch_related('backlinks__board')
         }
 
         for thread in threads_on_page:
@@ -1017,6 +1020,7 @@ def board_index(request, uri, page=1):
         thread_previews.append({
             'thread': td['thread'],
             'op': op,
+            'op_backlinks': list(op.backlinks.all()),
             'op_content': parse_post_content(
                 op.content,
                 board_uri=uri,
@@ -1059,14 +1063,28 @@ def board_index(request, uri, page=1):
     })
 
 
+def _ajax_captcha_payload(is_thread: bool = False) -> dict:
+    if not is_captcha_required(is_thread=is_thread):
+        return {}
+    _, new_token = generate_captcha_challenge()
+    return {
+        'captcha_token': new_token,
+        'captcha_img_url': f"{reverse('board:captcha_image')}?token={new_token}",
+    }
+
+
 def thread_detail(request, uri, thread_id):
     thread = get_object_or_404(Thread, id=thread_id, board__uri=uri)
     board = thread.board
     is_staff = is_staff_check(request.user)
+    is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
 
     if request.method == 'POST':
         if thread.is_archived or (thread.is_locked and not is_staff):
-            return HttpResponseBadRequest("This thread is archived/locked. Replies are disabled.")
+            err_msg = "This thread is archived/locked. Replies are disabled."
+            if is_ajax:
+                return JsonResponse({'ok': False, 'error': err_msg}, status=400)
+            return HttpResponseBadRequest(err_msg)
 
         form = PostForm(request.POST, request.FILES, is_thread=False, user=request.user)
         if form.is_valid():
@@ -1087,13 +1105,27 @@ def thread_detail(request, uri, thread_id):
                     is_staff=is_staff,
                 )
 
+                if is_ajax:
+                    payload = {
+                        'ok': True,
+                        'post_num': post.post_num,
+                        'thread_id': thread.id,
+                        'redirect_url': f"{request.path}#p{post.post_num}",
+                    }
+                    payload.update(_ajax_captcha_payload(is_thread=False))
+                    return JsonResponse(payload, status=201)
+
                 return redirect(f"{request.path}#p{post.post_num}")
             except BannedException as e:
+                if is_ajax:
+                    return JsonResponse({'ok': False, 'error': f"You are banned: {e.ban.reason}"}, status=403)
                 return render(request, 'board/banned.html', {
                     'board': board,
                     'ban': e.ban,
                 }, status=403)
             except (ThreadLockedException, ThreadArchivedException) as e:
+                if is_ajax:
+                    return JsonResponse({'ok': False, 'error': str(e)}, status=400)
                 return HttpResponseBadRequest(str(e))
             except (
                 CooldownException,
@@ -1106,8 +1138,21 @@ def thread_detail(request, uri, thread_id):
                 ValidationError,
             ) as e:
                 msg = e.messages[0] if hasattr(e, 'messages') else str(e)
+                if is_ajax:
+                    payload = {'ok': False, 'error': msg}
+                    payload.update(_ajax_captcha_payload(is_thread=False))
+                    return JsonResponse(payload, status=400)
                 is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
                 form.add_error('file' if is_file_err else None, msg)
+        elif is_ajax:
+            first_error = "Please check your reply fields."
+            for field_errors in form.errors.values():
+                if field_errors:
+                    first_error = str(field_errors[0])
+                    break
+            payload = {'ok': False, 'error': first_error, 'errors': form.errors.get_json_data()}
+            payload.update(_ajax_captcha_payload(is_thread=False))
+            return JsonResponse(payload, status=400)
     else:
         quote_num = request.GET.get('quote')
         initial_data = {}

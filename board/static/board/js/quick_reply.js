@@ -50,21 +50,107 @@ document.addEventListener('DOMContentLoaded', () => {
                         <input type="password" name="password" placeholder="Password" style="width: 130px; margin-bottom: 0;">
                         <input type="submit" value="${isThreadView ? 'Reply' : 'New Thread'}" style="margin-bottom: 0;">
                     </div>
+                    <div id="qr-status"></div>
                 </form>
             </div>
         `;
 
         const qrForm = box.querySelector('#qr-body form');
+        const statusEl = box.querySelector('#qr-status');
+        const submitBtn = qrForm.querySelector('input[type="submit"]');
+
         if (!isThreadView) {
             qrForm.setAttribute('action', window.location.pathname);
         }
-        qrForm.addEventListener('submit', () => {
+
+        function setStatus(msg, isError) {
+            if (!statusEl) return;
+            statusEl.textContent = msg || '';
+            statusEl.className = msg ? (isError ? 'qr-error' : 'qr-ok') : '';
+        }
+
+        function applyCaptchaFromPayload(data) {
+            if (!data || !data.captcha_token) return;
+            document.querySelectorAll('input[name="captcha_token"]').forEach(el => {
+                el.value = data.captcha_token;
+            });
+            if (data.captcha_img_url) {
+                document.querySelectorAll('.captcha-img').forEach(el => {
+                    el.src = data.captcha_img_url;
+                });
+            }
+            const qrCapInput = box.querySelector('#qr-captcha-input');
+            if (qrCapInput) qrCapInput.value = '';
+        }
+
+        qrForm.addEventListener('submit', async (ev) => {
             try {
                 const pwInput = qrForm.querySelector('input[name="password"]');
                 if (pwInput && pwInput.value) {
                     localStorage.setItem('pyuchan_post_password', pwInput.value);
                 }
             } catch (e) {}
+
+            // Use AJAX submission on thread pages to avoid full-page reload
+            if (!isThreadView) return;
+            ev.preventDefault();
+
+            if (submitBtn.disabled) return;
+            submitBtn.disabled = true;
+            const origLabel = submitBtn.value;
+            submitBtn.value = 'Posting...';
+            setStatus('', false);
+
+            try {
+                const targetUrl = qrForm.getAttribute('action') || window.location.pathname;
+                const resp = await fetch(targetUrl, {
+                    method: 'POST',
+                    body: new FormData(qrForm),
+                    headers: {
+                        'X-Requested-With': 'XMLHttpRequest',
+                        'Accept': 'application/json',
+                    },
+                    credentials: 'same-origin',
+                });
+
+                const contentType = resp.headers.get('content-type') || '';
+                if (!contentType.includes('application/json')) {
+                    setStatus(`Post failed (HTTP ${resp.status}).`, true);
+                    return;
+                }
+
+                const data = await resp.json();
+                applyCaptchaFromPayload(data);
+
+                if (resp.ok && data.ok) {
+                    qrForm.querySelector('textarea[name="content"]').value = '';
+                    const subj = qrForm.querySelector('input[name="subject"]');
+                    if (subj) subj.value = '';
+                    const fileInput = qrForm.querySelector('input[type="file"]');
+                    if (fileInput) fileInput.value = '';
+                    const spoilerCb = qrForm.querySelector('input[name="spoiler"]');
+                    if (spoilerCb) spoilerCb.checked = false;
+
+                    setStatus(`Posted No. ${data.post_num}.`, false);
+
+                    if (typeof window.pyuchanFetchUpdates === 'function') {
+                        await window.pyuchanFetchUpdates();
+                    }
+                    setTimeout(() => {
+                        if (statusEl && statusEl.className === 'qr-ok') {
+                            setStatus('', false);
+                        }
+                    }, 3000);
+                } else {
+                    setStatus(data.error || 'Could not submit reply.', true);
+                }
+            } catch (err) {
+                console.error('Quick Reply AJAX error:', err);
+                setStatus('Network error while submitting reply.', true);
+            } finally {
+                submitBtn.disabled = false;
+                submitBtn.value = origLabel;
+            }
         });
 
         const mainCsrf = document.querySelector('input[name="csrfmiddlewaretoken"]');

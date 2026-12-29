@@ -139,7 +139,7 @@
                 {% if item.op.image %}
                     <div class="file-info">
                         File: <a href="{{ item.op.image.url }}" target="_blank">{{ item.op.file_name }}</a>
-                        ({{ item.op.file_size|filesizeformat }}{% if item.op.image_width and item.op.image_height %}, {{ item.op.image_width }}x{{ item.op.image_height }}{% endif %})
+                        ({{ item.op.file_size|filesizeformat }}{% if item.op.image_width and item.op.image_height %}, {{ item.op.image_width }}x{{ item.op.image_height }}{% endif %}{% if item.op.formatted_duration %}, {{ item.op.formatted_duration }}{% endif %})
                         {% if item.op.is_spoiler %}
                             <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
                         {% endif %}
@@ -152,7 +152,8 @@
                                 </summary>
                                 <div>
                                     <span class="close-video-btn">[Close Video]</span>
-                                    <video controls class="inline-video">
+                                    <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                                    <video controls loop class="inline-video">
                                         <source src="{{ item.op.image.url }}">
                                     </video>
                                 </div>
@@ -163,6 +164,9 @@
                             </a>
                         {% endif %}
                     </div>
+                    {% if item.op.is_playable_audio %}
+                        <audio controls preload="none" class="inline-audio" src="{{ item.op.image.url }}"></audio>
+                    {% endif %}
                 {% elif item.op.is_file_deleted %}
                     <div class="file-info">
                         <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>
@@ -170,6 +174,7 @@
                 {% endif %}
 
                 <div class="op-meta">
+                    <a href="javascript:void(0);" class="qol-btn hide-post-btn" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[−]</a>
                     <input type="checkbox" name="delete_post" value="{{ item.op.id }}">
                     {% if item.op.subject %}<span class="post-subject">{{ item.op.subject }}</span>{% endif %}
 
@@ -187,9 +192,22 @@
                     {{ item.op.created_at|post_date }}
                     <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num">No. {{ item.op.post_num }}</a>
                     [<a href="{% url 'board:thread' board.uri item.thread.id %}">Reply</a>]
+                    [<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}">Watch</a>]
 
                     {% if item.thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
                     {% if item.thread.is_locked %} <strong>[Locked]</strong>{% endif %}
+
+                    {% if item.op_backlinks %}
+                        <span class="post-backlinks">
+                            {% for ref in item.op_backlinks %}
+                                {% if ref.board_id == board.id %}
+                                    <a href="{% url 'board:thread' board.uri ref.thread_id %}#p{{ ref.post_num }}">&gt;&gt;{{ ref.post_num }}</a>
+                                {% else %}
+                                    <a href="/{{ ref.board.uri }}/res/{{ ref.thread_id }}/#p{{ ref.post_num }}">&gt;&gt;&gt;/{{ ref.board.uri }}/{{ ref.post_num }}</a>
+                                {% endif %}
+                            {% endfor %}
+                        </span>
+                    {% endif %}
 
                     {% if user.is_staff and perms.board.add_ban or user.is_staff and perms.board.change_post %}
                         <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
@@ -211,14 +229,17 @@
             {% if item.omitted_count > 0 %}
                 <div class="omitted-notice">
                     {{ item.omitted_count }} post{{ item.omitted_count|pluralize }} omitted.
-                    <a href="{% url 'board:thread' board.uri item.thread.id %}">Click here to view.</a>
+                    <a href="{% url 'board:thread' board.uri item.thread.id %}">Click here to view</a>
+                    [<a href="javascript:void(0);" class="expand-thread-btn" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}">Expand</a>]
                 </div>
             {% endif %}
 
             <!-- Recent Preview Replies -->
-            {% for reply_item in item.replies %}
-                {% include 'board/reply_partial.html' with item=reply_item is_staff=user.is_staff board=board is_index=True %}
-            {% endfor %}
+            <div class="index-replies-container">
+                {% for reply_item in item.replies %}
+                    {% include 'board/reply_partial.html' with item=reply_item is_staff=user.is_staff board=board is_index=True %}
+                {% endfor %}
+            </div>
         </div>
         <hr>
     {% empty %}
@@ -259,9 +280,10 @@
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
                             <label style="margin-left: 8px;">Style:
-                                <select id="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+                                <select id="style-selector" class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
                                     <option value="burichan">Yotsuba B</option>
                                     <option value="futaba">Yotsuba</option>
+                                    <option value="tomorrow">Tomorrow (Dark)</option>
                                 </select>
                             </label>
                         </td>

@@ -403,6 +403,7 @@ def delete_post_media(post: Post) -> None:
     post.file_size = 0
     post.image_width = None
     post.image_height = None
+    post.media_duration = None
     post.is_file_deleted = True
 
     # Persist cleared references to the database immediately
@@ -414,6 +415,7 @@ def delete_post_media(post: Post) -> None:
         file_size=0,
         image_width=None,
         image_height=None,
+        media_duration=None,
         is_file_deleted=True
     )
 

@@ -5,7 +5,7 @@ from django.utils import timezone
 from django.conf import settings
 from django.templatetags.static import static
 
-from .conf import ALLOWED_IMAGE_EXTENSIONS, ALLOWED_VIDEO_EXTENSIONS, FILE_ICON_MAP
+from .conf import ALLOWED_IMAGE_EXTENSIONS, ALLOWED_VIDEO_EXTENSIONS, FILE_ICON_MAP, PLAYABLE_AUDIO_EXTENSIONS
 
 
 class AuditLog(models.Model):
@@ -172,6 +172,7 @@ class Post(models.Model):
     file_size = models.PositiveIntegerField(default=0)
     image_width = models.PositiveIntegerField(null=True, blank=True)
     image_height = models.PositiveIntegerField(null=True, blank=True)
+    media_duration = models.FloatField(null=True, blank=True)
 
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
@@ -234,6 +235,21 @@ class Post(models.Model):
     @property
     def is_video(self) -> bool:
         return self.file_ext in ALLOWED_VIDEO_EXTENSIONS
+
+    @property
+    def is_playable_audio(self) -> bool:
+        return self.file_ext in PLAYABLE_AUDIO_EXTENSIONS
+
+    @property
+    def formatted_duration(self) -> str:
+        if not self.media_duration or self.media_duration <= 0:
+            return ""
+        total_sec = int(round(self.media_duration))
+        hours, rem = divmod(total_sec, 3600)
+        mins, secs = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}:{mins:02d}:{secs:02d}"
+        return f"{mins}:{secs:02d}"
 
     @property
     def is_non_image(self) -> bool:

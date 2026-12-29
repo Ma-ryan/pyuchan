@@ -1,5 +1,6 @@
 import html
 import re
+import secrets
 from .models import Post, Board
 
 
@@ -81,6 +82,28 @@ def parse_post_content(
         return ""
 
     escaped_text = html.escape(raw_content)
+    nonce = secrets.token_hex(6)
+
+    # 0. Extract [code]...[/code] blocks first so quotes, formatting, URLs, and
+    # greentext never mutate code content.
+    code_blocks: list[str] = []
+    code_pattern = re.compile(r'\[code\](.*?)\[/code\]', re.IGNORECASE | re.DOTALL)
+
+    def stash_code(match):
+        inner = match.group(1)
+        if inner.startswith('\r\n'):
+            inner = inner[2:]
+        elif inner.startswith('\n'):
+            inner = inner[1:]
+        if inner.endswith('\r\n'):
+            inner = inner[:-2]
+        elif inner.endswith('\n'):
+            inner = inner[:-1]
+        idx = len(code_blocks)
+        code_blocks.append(f'<pre class="code-block"><code>{inner}</code></pre>')
+        return f"@@PYUCHAN_CODE_{nonce}_{idx}@@"
+
+    escaped_text = code_pattern.sub(stash_code, escaped_text)
 
     # 1. Spoilers: [spoiler]...[/spoiler] or [s]...[/s] (matching open/close tags).
     # Wrap each line individually so multi-line spoilers never produce misnested
@@ -96,7 +119,31 @@ def parse_post_content(
 
     escaped_text = spoiler_pattern.sub(replace_spoiler, escaped_text)
 
-    # 2. Cross-board quotes: >>>/b/123 or >>>/b/
+    # 2. Auto-link http(s):// URLs into stashed placeholders before quote/inline
+    # emphasis parsing so characters like '*' inside URLs are never mangled.
+    link_placeholders: list[str] = []
+    url_pattern = re.compile(r'(https?://(?:(?!&(?:quot|#x27|lt|gt);)[^\s<>\[\]])+)')
+
+    def stash_url(match):
+        raw_url = match.group(1)
+        trailing = ""
+        while raw_url and raw_url[-1] in ".,;:!?)']":
+            # Keep balanced closing paren if URL contains an opening paren (e.g. Wikipedia)
+            if raw_url[-1] == ")" and raw_url.count("(") >= raw_url.count(")"):
+                break
+            trailing = raw_url[-1] + trailing
+            raw_url = raw_url[:-1]
+        if not raw_url or raw_url in ("http://", "https://"):
+            return match.group(0)
+        idx = len(link_placeholders)
+        link_placeholders.append(
+            f'<a class="post-url" href="{raw_url}" target="_blank" rel="noopener noreferrer nofollow">{raw_url}</a>'
+        )
+        return f"@@PYUCHAN_LINK_{nonce}_{idx}@@{trailing}"
+
+    escaped_text = url_pattern.sub(stash_url, escaped_text)
+
+    # 3. Cross-board quotes: >>>/b/123 or >>>/b/
     def replace_cross_board(match):
         target_board = match.group(1).lower()
         post_num_str = match.group(2)
@@ -120,19 +167,23 @@ def parse_post_content(
                 thread_id = target_post['thread_id'] if target_post else None
 
             if thread_id:
-                return (
+                idx = len(link_placeholders)
+                link_placeholders.append(
                     f'<a class="quotelink" href="/{target_board}/res/{thread_id}/#p{target_post_num}">'
                     f'&gt;&gt;&gt;/{target_board}/{target_post_num}</a>'
                 )
+                return f"@@PYUCHAN_LINK_{nonce}_{idx}@@"
             return f'<span class="quotelink-dead">&gt;&gt;&gt;/{target_board}/{target_post_num}</span>'
 
         # Target board index link: >>>/b/
-        return f'<a class="quotelink" href="/{target_board}/">&gt;&gt;&gt;/{target_board}/</a>'
+        idx = len(link_placeholders)
+        link_placeholders.append(f'<a class="quotelink" href="/{target_board}/">&gt;&gt;&gt;/{target_board}/</a>')
+        return f"@@PYUCHAN_LINK_{nonce}_{idx}@@"
 
     cross_board_pattern = re.compile(r'(?<!&gt;)&gt;&gt;&gt;/([a-zA-Z0-9_-]+)/(?:(?:&gt;&gt;)?(\d{1,9})(?!\d))?')
     escaped_text = cross_board_pattern.sub(replace_cross_board, escaped_text)
 
-    # 3. Local quotes: (?<![>/])>>123
+    # 4. Local quotes: (?<![>/])>>123
     def replace_quote(match):
         post_num_str = match.group(1)
         post_num = int(post_num_str)
@@ -146,7 +197,11 @@ def parse_post_content(
         if thread_id:
             is_op = (op_post_num is not None and post_num == op_post_num)
             suffix = " (OP)" if is_op else ""
-            return f'<a class="quotelink" href="/{board_uri}/res/{thread_id}/#p{post_num}">&gt;&gt;{post_num}{suffix}</a>'
+            idx = len(link_placeholders)
+            link_placeholders.append(
+                f'<a class="quotelink" href="/{board_uri}/res/{thread_id}/#p{post_num}">&gt;&gt;{post_num}{suffix}</a>'
+            )
+            return f"@@PYUCHAN_LINK_{nonce}_{idx}@@"
 
         return f'<span class="quotelink-dead">&gt;&gt;{post_num_str}</span>'
 
@@ -155,7 +210,13 @@ def parse_post_content(
     # '/' (tail of an unmatched cross-board quote '>>>/b/>>123').
     escaped_text = re.sub(r'(?<!&gt;)(?<!/)&gt;&gt;(\d{1,9})(?!\d)(?:\s*\(OP\))?', replace_quote, escaped_text)
 
-    # 4. Greentext handling
+    # 5. Inline bold & italic formatting (single-line so tags never misnest with greentext)
+    escaped_text = re.sub(r'\[b\]([^\n]+?)\[/b\]', r'<strong>\1</strong>', escaped_text, flags=re.IGNORECASE)
+    escaped_text = re.sub(r'\*\*([^\s*\n](?:[^\n]*?[^\s*\n])?)\*\*', r'<strong>\1</strong>', escaped_text)
+    escaped_text = re.sub(r'\[i\]([^\n]+?)\[/i\]', r'<em>\1</em>', escaped_text, flags=re.IGNORECASE)
+    escaped_text = re.sub(r'(?<!\*)\*(?!\s)([^\n*]+?)(?<!\s)\*(?!\*)', r'<em>\1</em>', escaped_text)
+
+    # 6. Greentext handling
     lines = escaped_text.splitlines()
     processed_lines = []
     for line in lines:
@@ -165,4 +226,12 @@ def parse_post_content(
         else:
             processed_lines.append(line)
 
-    return "<br>".join(processed_lines)
+    rendered = "<br>".join(processed_lines)
+
+    # 7. Restore stashed link and code block HTML
+    for idx, html_link in enumerate(link_placeholders):
+        rendered = rendered.replace(f"@@PYUCHAN_LINK_{nonce}_{idx}@@", html_link)
+    for idx, html_code in enumerate(code_blocks):
+        rendered = rendered.replace(f"@@PYUCHAN_CODE_{nonce}_{idx}@@", html_code)
+
+    return rendered

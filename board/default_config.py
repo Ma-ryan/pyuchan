@@ -57,8 +57,11 @@ ALLOWED_VIDEO_EXTENSIONS = [
 ]
 
 # Permitted non-image formats
-ALLOWED_AUDIO_EXTENSIONS = [
-    ".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac",
+PLAYABLE_AUDIO_EXTENSIONS = [
+    ".mp3", ".ogg", ".opus", ".flac", ".wav", ".m4a", ".aac"
+]
+
+ALLOWED_AUDIO_EXTENSIONS = PLAYABLE_AUDIO_EXTENSIONS + [
     ".mod", ".it", ".xm", ".s3m", ".sid", ".nsf", ".spc", ".mid"
 ]
 
