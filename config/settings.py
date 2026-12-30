@@ -235,6 +235,7 @@ MEDIA_ROOT = os.environ.get('DJANGO_MEDIA_ROOT') or os.path.join(BASE_DIR, 'medi
 # Allow same-origin framing for /frames/ while SecurityHeadersMiddleware
 # keeps /admin/ and /media/ strictly X-Frame-Options: DENY.
 X_FRAME_OPTIONS = 'SAMEORIGIN'
+SILENCED_SYSTEM_CHECKS = ['security.W019']
 
 # ==============================================================================
 # Production Security Settings (Enabled when DEBUG = False)
