@@ -1,5 +1,7 @@
 {% extends 'board/base.html' %}
 
+{% block title %}You Are Banned - pyuchan{% endblock %}
+
 {% block content %}
 <div class="board-header">
     <div class="board-title" style="color: #af0a0f;">You Are Banned</div>
@@ -7,29 +9,35 @@
 
 <hr>
 
-<div style="max-width: 600px; margin: 30px auto; background: #eaedf0; border: 2px solid #af0a0f; padding: 15px; font-size: 10pt;">
+<div style="max-width: 600px; margin: 30px auto; background: var(--reply-bg); border: 2px solid #af0a0f; padding: 15px; font-size: 10pt;">
     <p style="font-weight: bold; margin-top: 0; color: #af0a0f;">
-        Your IP address is currently banned from posting.
+        Your connection is currently banned from posting.
     </p>
 
     <table style="width: 100%; border-collapse: collapse; margin-top: 10px;">
         <tr>
-            <th style="text-align: left; padding: 4px; border-bottom: 1px solid #ccc; width: 140px;">Scope:</th>
-            <td style="padding: 4px; border-bottom: 1px solid #ccc;">
+            <th style="text-align: left; padding: 4px; border-bottom: 1px solid var(--reply-border); width: 140px;">Scope:</th>
+            <td style="padding: 4px; border-bottom: 1px solid var(--reply-border);">
                 {% if ban.board %}/{{ ban.board.uri }}/{% else %}<strong>GLOBAL</strong> (All Boards){% endif %}
             </td>
         </tr>
         <tr>
-            <th style="text-align: left; padding: 4px; border-bottom: 1px solid #ccc;">Reason:</th>
-            <td style="padding: 4px; border-bottom: 1px solid #ccc;">{{ ban.reason }}</td>
+            <th style="text-align: left; padding: 4px; border-bottom: 1px solid var(--reply-border);">Type:</th>
+            <td style="padding: 4px; border-bottom: 1px solid var(--reply-border);">
+                {% if ban.is_range_ban %}Subnet Range (/24 or /64){% else %}Single IP{% endif %}
+            </td>
         </tr>
         <tr>
-            <th style="text-align: left; padding: 4px; border-bottom: 1px solid #ccc;">Ban Placed:</th>
-            <td style="padding: 4px; border-bottom: 1px solid #ccc;">{{ ban.created_at|date:"Y-m-d H:i:s" }}</td>
+            <th style="text-align: left; padding: 4px; border-bottom: 1px solid var(--reply-border);">Reason:</th>
+            <td style="padding: 4px; border-bottom: 1px solid var(--reply-border);">{{ ban.reason }}</td>
         </tr>
         <tr>
-            <th style="text-align: left; padding: 4px; border-bottom: 1px solid #ccc;">Expires:</th>
-            <td style="padding: 4px; border-bottom: 1px solid #ccc;">
+            <th style="text-align: left; padding: 4px; border-bottom: 1px solid var(--reply-border);">Ban Placed:</th>
+            <td style="padding: 4px; border-bottom: 1px solid var(--reply-border);">{{ ban.created_at|date:"Y-m-d H:i:s" }}</td>
+        </tr>
+        <tr>
+            <th style="text-align: left; padding: 4px; border-bottom: 1px solid var(--reply-border);">Expires:</th>
+            <td style="padding: 4px; border-bottom: 1px solid var(--reply-border);">
                 {% if ban.expires_at %}
                     {{ ban.expires_at|date:"Y-m-d H:i:s" }}
                 {% else %}
@@ -39,8 +47,52 @@
         </tr>
     </table>
 
+    <!-- Ban Appeal Section -->
+    <div style="margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--reply-border);">
+        <div style="font-weight: bold; margin-bottom: 6px;">Appeal This Ban</div>
+
+        {% if appeal_success %}
+            <div style="padding: 6px 10px; margin-bottom: 8px; background: #ddffdd; color: #117743; border: 1px solid #117743; font-weight: bold;">
+                {{ appeal_success }}
+            </div>
+        {% endif %}
+
+        {% if appeal_error %}
+            <div style="padding: 6px 10px; margin-bottom: 8px; background: #ffdddd; color: #ba2121; border: 1px solid #ba2121; font-weight: bold;">
+                {{ appeal_error }}
+            </div>
+        {% endif %}
+
+        {% if latest_appeal %}
+            <div style="font-size: 9pt; margin-bottom: 10px; padding: 8px; border: 1px solid var(--reply-border);">
+                <div><strong>Latest Appeal Status:</strong> {{ latest_appeal.get_status_display }}</div>
+                <div style="margin-top: 4px;"><strong>Your Message:</strong> {{ latest_appeal.message }}</div>
+                {% if latest_appeal.staff_response %}
+                    <div style="margin-top: 4px;"><strong>Staff Response:</strong> {{ latest_appeal.staff_response }}</div>
+                {% endif %}
+            </div>
+        {% endif %}
+
+        {% if not latest_appeal or latest_appeal.status == 'denied' %}
+            <form method="post" action="{% url 'board:submit_ban_appeal' ban.id %}">
+                {% csrf_token %}
+                <textarea name="appeal_message" rows="3" maxlength="1000" required
+                          style="width: 100%; box-sizing: border-box; font-size: 9pt;"
+                          placeholder="Explain why you believe this ban should be lifted..."></textarea>
+                <div style="margin-top: 6px;">
+                    <button type="submit">Submit Appeal</button>
+                </div>
+            </form>
+        {% endif %}
+    </div>
+
     <div style="margin-top: 15px; text-align: center;">
-        [<a href="{% url 'board:index' board.uri %}">Return to /{{ board.uri }}/</a>]
+        {% if board %}
+            [<a href="{% url 'board:index' board.uri %}">Return to /{{ board.uri }}/</a>]
+        {% else %}
+            [<a href="/">Return Home</a>]
+        {% endif %}
+        [<a href="{% url 'board:public_bans' %}">Public Ban List</a>]
     </div>
 </div>
 {% endblock %}

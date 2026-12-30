@@ -1,0 +1,346 @@
+import os
+from datetime import timezone as py_timezone
+
+from django.core.paginator import EmptyPage, Paginator
+from django.db.models import Count, Q
+from django.http import Http404, JsonResponse
+from django.shortcuts import get_object_or_404
+from django.views.decorators.http import require_GET
+
+from .conf import MAX_BODY_LENGTH, MAX_FILE_SIZE, THREADS_PER_PAGE
+from .models import Board, Post, Thread
+from .parser import build_quote_resolver_map, parse_post_content
+
+
+def _api_response(data, *, safe: bool = True, max_age: int = 10) -> JsonResponse:
+    resp = JsonResponse(data, safe=safe)
+    resp["Cache-Control"] = f"public, max-age={max_age}"
+    resp["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+def _serialize_post(
+    post: Post,
+    parsed_html: str,
+    *,
+    thread: Thread | None = None,
+    op_num: int | None = None,
+    reply_count: int | None = None,
+    image_count: int | None = None,
+) -> dict:
+    """
+    Serializes a Post to a 4chan-compatible read-only JSON dict.
+    Strictly omits private fields (ip_hash, ip_subnet_hash, password, email).
+    """
+    dt_utc = post.created_at.astimezone(py_timezone.utc)
+    data = {
+        "no": post.post_num,
+        "resto": 0 if post.is_op else (op_num or 0),
+        "time": int(dt_utc.timestamp()),
+        "now": dt_utc.strftime("%m/%d/%y(%a)%H:%M:%S"),
+        "name": post.name,
+        "thread_id": post.thread_id,
+    }
+
+    if post.tripcode:
+        data["trip"] = post.tripcode
+    if post.capcode and post.capcode != "none":
+        data["capcode"] = post.capcode
+    if post.subject:
+        data["sub"] = post.subject
+    if parsed_html:
+        data["com"] = parsed_html
+    if post.mod_notice:
+        data["mod_notice"] = post.mod_notice
+
+    if post.image:
+        base_name, ext = os.path.splitext(post.file_name or os.path.basename(post.image.name))
+        data["filename"] = base_name
+        data["ext"] = ext.lower() or post.file_ext
+        data["fsize"] = post.file_size
+        if post.file_hash:
+            data["sha256"] = post.file_hash
+        if post.image_width:
+            data["w"] = post.image_width
+        if post.image_height:
+            data["h"] = post.image_height
+        if post.media_duration:
+            data["duration"] = post.media_duration
+        data["file_url"] = post.image.url
+        data["tn_url"] = post.thumbnail_url
+        if post.is_spoiler:
+            data["spoiler"] = 1
+    elif post.is_file_deleted:
+        data["filedeleted"] = 1
+
+    if post.is_op and thread is not None:
+        if thread.is_sticky:
+            data["sticky"] = 1
+        if thread.is_locked:
+            data["closed"] = 1
+        if thread.is_archived:
+            data["archived"] = 1
+            if thread.archived_at:
+                data["archived_on"] = int(thread.archived_at.astimezone(py_timezone.utc).timestamp())
+        if reply_count is not None:
+            data["replies"] = reply_count
+        if image_count is not None:
+            data["images"] = image_count
+        if thread.board.bump_limit > 0 and thread.post_count >= thread.board.bump_limit:
+            data["bumplimit"] = 1
+
+    return data
+
+
+@require_GET
+def api_boards(request):
+    boards = Board.objects.all().order_by("uri")
+    payload = {
+        "boards": [
+            {
+                "board": b.uri,
+                "title": b.title,
+                "meta_description": b.subtitle,
+                "bump_limit": b.bump_limit,
+                "pages": b.max_pages,
+                "per_page": THREADS_PER_PAGE,
+                "max_filesize": MAX_FILE_SIZE,
+                "max_comment_chars": MAX_BODY_LENGTH,
+            }
+            for b in boards
+        ]
+    }
+    return _api_response(payload, max_age=60)
+
+
+@require_GET
+def api_catalog(request, uri):
+    board = get_object_or_404(Board, uri=uri)
+    threads = list(
+        Thread.objects.filter(board=board, is_archived=False)
+        .select_related("board")
+        .annotate(
+            image_replies_count=Count(
+                "posts",
+                filter=Q(posts__is_op=False, posts__image__isnull=False) & ~Q(posts__image=""),
+            )
+        )
+        .order_by("-is_sticky", "-last_bumped")
+    )
+
+    if board.max_pages > 0:
+        threads = threads[: board.max_pages * THREADS_PER_PAGE]
+
+    thread_ids = [t.id for t in threads]
+    op_map = {
+        p.thread_id: p
+        for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+    } if thread_ids else {}
+
+    posts_to_parse = list(op_map.values())
+    local_map, cross_map, valid_boards = build_quote_resolver_map(posts_to_parse, uri)
+
+    pages = []
+    for idx in range(0, len(threads), THREADS_PER_PAGE):
+        page_num = (idx // THREADS_PER_PAGE) + 1
+        page_threads = []
+        for t in threads[idx : idx + THREADS_PER_PAGE]:
+            op = op_map.get(t.id)
+            if not op:
+                continue
+            parsed = parse_post_content(
+                op.content,
+                board_uri=uri,
+                op_post_num=op.post_num,
+                local_map=local_map,
+                cross_map=cross_map,
+                valid_boards=valid_boards,
+            )
+            page_threads.append(
+                _serialize_post(
+                    op,
+                    parsed,
+                    thread=t,
+                    op_num=op.post_num,
+                    reply_count=max(0, t.post_count - 1),
+                    image_count=t.image_replies_count,
+                )
+            )
+        pages.append({"page": page_num, "threads": page_threads})
+
+    return _api_response(pages, safe=False)
+
+
+@require_GET
+def api_threads(request, uri):
+    board = get_object_or_404(Board, uri=uri)
+    threads = list(
+        Thread.objects.filter(board=board, is_archived=False)
+        .order_by("-is_sticky", "-last_bumped")
+    )
+    if board.max_pages > 0:
+        threads = threads[: board.max_pages * THREADS_PER_PAGE]
+
+    thread_ids = [t.id for t in threads]
+    op_nums = dict(
+        Post.objects.filter(thread_id__in=thread_ids, is_op=True).values_list("thread_id", "post_num")
+    ) if thread_ids else {}
+
+    pages = []
+    for idx in range(0, len(threads), THREADS_PER_PAGE):
+        page_num = (idx // THREADS_PER_PAGE) + 1
+        page_items = []
+        for t in threads[idx : idx + THREADS_PER_PAGE]:
+            op_num = op_nums.get(t.id)
+            if op_num is None:
+                continue
+            page_items.append(
+                {
+                    "no": op_num,
+                    "thread_id": t.id,
+                    "last_modified": int(t.last_bumped.astimezone(py_timezone.utc).timestamp()),
+                    "replies": max(0, t.post_count - 1),
+                }
+            )
+        pages.append({"page": page_num, "threads": page_items})
+
+    return _api_response(pages, safe=False)
+
+
+@require_GET
+def api_page(request, uri, page):
+    board = get_object_or_404(Board, uri=uri)
+    if page < 1 or (board.max_pages > 0 and page > board.max_pages):
+        raise Http404("Page does not exist.")
+
+    qs = (
+        Thread.objects.filter(board=board, is_archived=False)
+        .select_related("board")
+        .annotate(
+            image_replies_count=Count(
+                "posts",
+                filter=Q(posts__is_op=False, posts__image__isnull=False) & ~Q(posts__image=""),
+            )
+        )
+        .order_by("-is_sticky", "-last_bumped")
+    )
+    paginator = Paginator(qs, THREADS_PER_PAGE)
+    try:
+        page_obj = paginator.page(page)
+    except EmptyPage:
+        if page > 1:
+            raise Http404("Page does not exist.")
+        page_obj = paginator.page(1)
+
+    threads_on_page = list(page_obj)
+    thread_ids = [t.id for t in threads_on_page]
+    op_map = {
+        p.thread_id: p
+        for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+    } if thread_ids else {}
+
+    all_posts = []
+    thread_bundles = []
+    for t in threads_on_page:
+        op = op_map.get(t.id)
+        if not op:
+            continue
+        replies = list(t.posts.filter(is_op=False).order_by("-post_num")[:5])
+        replies.reverse()
+        thread_bundles.append((t, op, replies))
+        all_posts.append(op)
+        all_posts.extend(replies)
+
+    local_map, cross_map, valid_boards = build_quote_resolver_map(all_posts, uri)
+
+    serialized_threads = []
+    for t, op, replies in thread_bundles:
+        op_html = parse_post_content(
+            op.content,
+            board_uri=uri,
+            op_post_num=op.post_num,
+            local_map=local_map,
+            cross_map=cross_map,
+            valid_boards=valid_boards,
+        )
+        post_list = [
+            _serialize_post(
+                op,
+                op_html,
+                thread=t,
+                op_num=op.post_num,
+                reply_count=max(0, t.post_count - 1),
+                image_count=t.image_replies_count,
+            )
+        ]
+        for r in replies:
+            r_html = parse_post_content(
+                r.content,
+                board_uri=uri,
+                op_post_num=op.post_num,
+                local_map=local_map,
+                cross_map=cross_map,
+                valid_boards=valid_boards,
+            )
+            post_list.append(_serialize_post(r, r_html, op_num=op.post_num))
+        serialized_threads.append({"posts": post_list})
+
+    return _api_response({"threads": serialized_threads})
+
+
+@require_GET
+def api_thread(request, uri, thread_id):
+    thread = get_object_or_404(Thread.objects.select_related("board"), id=thread_id, board__uri=uri)
+    posts = list(thread.posts.order_by("post_num"))
+    op_post = posts[0] if posts else None
+    op_num = op_post.post_num if op_post else None
+
+    image_count = sum(1 for p in posts if not p.is_op and p.image)
+    local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
+
+    serialized_posts = []
+    for p in posts:
+        p_html = parse_post_content(
+            p.content,
+            board_uri=uri,
+            op_post_num=op_num,
+            local_map=local_map,
+            cross_map=cross_map,
+            valid_boards=valid_boards,
+        )
+        serialized_posts.append(
+            _serialize_post(
+                p,
+                p_html,
+                thread=thread if p.is_op else None,
+                op_num=op_num,
+                reply_count=max(0, thread.post_count - 1) if p.is_op else None,
+                image_count=image_count if p.is_op else None,
+            )
+        )
+
+    return _api_response({"posts": serialized_posts})
+
+
+@require_GET
+def api_archive(request, uri):
+    board = get_object_or_404(Board, uri=uri)
+    archived = list(
+        Thread.objects.filter(board=board, is_archived=True)
+        .order_by("-archived_at", "-id")[:500]
+    )
+    thread_ids = [t.id for t in archived]
+    op_nums = dict(
+        Post.objects.filter(thread_id__in=thread_ids, is_op=True).values_list("thread_id", "post_num")
+    ) if thread_ids else {}
+
+    data = [
+        {
+            "thread_id": t.id,
+            "no": op_nums.get(t.id),
+            "archived_on": int(t.archived_at.astimezone(py_timezone.utc).timestamp()) if t.archived_at else None,
+        }
+        for t in archived
+        if t.id in op_nums
+    ]
+    return _api_response(data, safe=False, max_age=30)

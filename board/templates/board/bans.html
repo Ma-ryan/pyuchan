@@ -1,0 +1,93 @@
+{% extends 'board/base.html' %}
+{% load static board_tags %}
+
+{% block title %}Public Ban List - pyuchan{% endblock %}
+
+{% block content %}
+<div class="board-header">
+    <div class="board-title">Public Ban List</div>
+    <div class="board-subtitle">Recent moderation actions (IP addresses and hashes are never publicly disclosed).</div>
+</div>
+
+<hr>
+
+<table style="width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 9pt;">
+    <thead>
+        <tr style="background: var(--form-th-bg); border: 1px solid var(--form-border);">
+            <th style="padding: 5px; text-align: left;">Scope</th>
+            <th style="padding: 5px; text-align: left;">Type</th>
+            <th style="padding: 5px; text-align: left;">Reason</th>
+            <th style="padding: 5px; text-align: left;">Placed</th>
+            <th style="padding: 5px; text-align: left;">Expires</th>
+            <th style="padding: 5px; text-align: center;">Status</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for ban in page_obj %}
+            <tr style="border-bottom: 1px solid var(--reply-border);">
+                <td style="padding: 6px 5px;">
+                    {% if ban.board %}
+                        <a href="{% url 'board:index' ban.board.uri %}">/{{ ban.board.uri }}/</a>
+                    {% else %}
+                        <strong>GLOBAL</strong>
+                    {% endif %}
+                </td>
+                <td style="padding: 6px 5px;">{% if ban.is_range_ban %}Range{% else %}IP{% endif %}</td>
+                <td style="padding: 6px 5px;">{{ ban.reason }}</td>
+                <td style="padding: 6px 5px;">{{ ban.created_at|post_date }}</td>
+                <td style="padding: 6px 5px;">
+                    {% if ban.expires_at %}
+                        {{ ban.expires_at|post_date }}
+                    {% else %}
+                        <em>Permanent</em>
+                    {% endif %}
+                </td>
+                <td style="padding: 6px 5px; text-align: center;">
+                    {% if ban.is_active %}
+                        <strong style="color: #af0a0f;">Active</strong>
+                    {% else %}
+                        <span style="color: #777;">Expired</span>
+                    {% endif %}
+                </td>
+            </tr>
+        {% empty %}
+            <tr>
+                <td colspan="6" style="text-align: center; padding: 20px; color: #666;">
+                    No bans recorded.
+                </td>
+            </tr>
+        {% endfor %}
+    </tbody>
+</table>
+
+<hr>
+
+{% if page_obj.paginator.num_pages > 1 %}
+<div class="pagelist" style="margin: 10px 0;">
+    {% if page_obj.has_previous %}
+        [<a href="?page={{ page_obj.previous_page_number }}">Previous</a>]
+    {% endif %}
+    {% for p in page_obj.paginator.page_range %}
+        {% if p == page_obj.number %}
+            <strong>[{{ p }}]</strong>
+        {% else %}
+            [<a href="?page={{ p }}">{{ p }}</a>]
+        {% endif %}
+    {% endfor %}
+    {% if page_obj.has_next %}
+        [<a href="?page={{ page_obj.next_page_number }}">Next</a>]
+    {% endif %}
+</div>
+{% endif %}
+
+<div class="nav-links" style="display: flex; justify-content: space-between; align-items: center;">
+    <div>[<a href="/">Home</a>]</div>
+    <label style="font-size: 8.5pt;">Style:
+        <select class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+            <option value="burichan">Yotsuba B</option>
+            <option value="futaba">Yotsuba</option>
+            <option value="tomorrow">Tomorrow (Dark)</option>
+        </select>
+    </label>
+</div>
+{% endblock %}

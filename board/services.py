@@ -1,6 +1,7 @@
 import hashlib
 import hmac
 import io
+import ipaddress
 import os
 import re
 from collections import defaultdict
@@ -37,7 +38,7 @@ from .conf import (
 from .dnsbl import check_ip_reputation, ProxyBlockedException
 from .image_meta import strip_jpeg_metadata, strip_webp_metadata
 from .jxl import strip_jxl_metadata
-from .models import Ban, Board, Post, Thread, Report, BannedFile, WordFilter, AuditLog
+from .models import Ban, BanAppeal, Board, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
 from .tripcode import MAX_NAME_LENGTH, parse_name_field
 
@@ -216,26 +217,103 @@ class ThreadArchivedException(Exception):
 
 # --- Hashing & Anti-Spam Gateways ---
 
-def hash_ip(ip: str, salt: str = "") -> str:
-    if not ip:
-        return ""
+def _ip_hash_secret(salt: str = "") -> bytes:
     secret = (
         salt
         or os.environ.get("DJANGO_IP_HASH_SECRET")
         or IP_HASH_SECRET
         or settings.SECRET_KEY
     )
+    return secret.encode("utf-8")
+
+
+def hash_ip(ip: str, salt: str = "") -> str:
+    if not ip:
+        return ""
     return hmac.new(
-        secret.encode("utf-8"),
+        _ip_hash_secret(salt),
         f"ip:{ip}".encode("utf-8"),
         hashlib.sha256,
     ).hexdigest()
 
 
-def check_ip_banned(ip_hash: str, board_id: int):
-    active_bans = Ban.objects.filter(
-        ip_hash=ip_hash
-    ).filter(
+def hash_ip_subnet(ip: str, salt: str = "") -> str:
+    """
+    Computes a privacy-preserving HMAC-SHA256 hash of the visitor's subnet
+    prefix (/24 for IPv4, /64 for IPv6) to enable range bans without storing
+    plaintext IP addresses.
+    """
+    if not ip:
+        return ""
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+    except ValueError:
+        return ""
+    prefix_len = 24 if addr.version == 4 else 64
+    network = ipaddress.ip_network(f"{addr.compressed}/{prefix_len}", strict=False)
+    return hmac.new(
+        _ip_hash_secret(salt),
+        f"subnet:{network.compressed}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def ban_matches_ip(ban: Ban, ip: str) -> bool:
+    if not ip or not ban.is_active():
+        return False
+    if ban.is_range_ban:
+        return bool(ban.ip_subnet_hash) and hmac.compare_digest(ban.ip_subnet_hash, hash_ip_subnet(ip))
+    return bool(ban.ip_hash) and hmac.compare_digest(ban.ip_hash, hash_ip(ip))
+
+
+def get_scoped_board_ids(user) -> set[int] | None:
+    """
+    Returns None if the user has global moderation scope (superuser or staff
+    without per-board moderator assignments), or a set of Board IDs if the
+    staff user is scoped to specific boards via Board.moderators.
+    """
+    if not user or not user.is_authenticated or not user.is_staff:
+        return set()
+    if user.is_superuser:
+        return None
+    board_ids = set(user.moderated_boards.values_list("id", flat=True))
+    return board_ids if board_ids else None
+
+
+def user_can_moderate_board(user, board: Board | None, perm: str | None = None) -> bool:
+    if not user or not user.is_authenticated or not user.is_staff:
+        return False
+    if perm and not user.has_perm(perm):
+        return False
+    if user.is_superuser:
+        return True
+    scoped_ids = get_scoped_board_ids(user)
+    if scoped_ids is None:
+        return True
+    if board is None:
+        return False
+    return board.id in scoped_ids
+
+
+def user_can_issue_global_ban(user) -> bool:
+    if not user or not user.is_authenticated or not user.is_staff:
+        return False
+    if not user.has_perm("board.add_ban"):
+        return False
+    return user.is_superuser or get_scoped_board_ids(user) is None
+
+
+def check_ip_banned(ip_hash: str, board_id: int, subnet_hash: str = ""):
+    if not ip_hash and not subnet_hash:
+        return
+
+    ban_match = Q()
+    if ip_hash:
+        ban_match |= Q(ip_hash=ip_hash, is_range_ban=False)
+    if subnet_hash:
+        ban_match |= Q(ip_subnet_hash=subnet_hash, is_range_ban=True)
+
+    active_bans = Ban.objects.filter(ban_match).filter(
         Q(board_id__isnull=True) | Q(board_id=board_id)
     )
 
@@ -625,6 +703,7 @@ def create_post(
 
     is_thread = (thread_id is None)
     ip_h = hash_ip(ip) if ip else ""
+    subnet_h = hash_ip_subnet(ip) if ip else ""
 
     # Serialize concurrent submissions from the same IP across boards
     sec_cache = _get_security_cache()
@@ -638,7 +717,7 @@ def create_post(
 
     try:
         if ip_h:
-            check_ip_banned(ip_h, board_id)
+            check_ip_banned(ip_h, board_id, subnet_hash=subnet_h)
             check_spam_cooldowns(ip, is_thread=is_thread)
             check_duplicate_content(ip, content)
 
@@ -686,7 +765,7 @@ def create_post(
 
             # Re-verify anti-spam checks under DB lock to prevent TOCTOU races
             if ip_h:
-                check_ip_banned(ip_h, board_id)
+                check_ip_banned(ip_h, board_id, subnet_hash=subnet_h)
                 check_spam_cooldowns(ip, is_thread=is_thread)
                 check_duplicate_content(ip, content)
                 if file_hash:
@@ -734,6 +813,7 @@ def create_post(
                 content=content,
                 password=make_password(password.strip()) if password and password.strip() else "",
                 ip_hash=ip_h,
+                ip_subnet_hash=subnet_h,
                 image=clean_image,
                 thumbnail=None,
                 file_name=original_filename[:255],

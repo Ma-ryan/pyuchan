@@ -209,7 +209,7 @@
                         </span>
                     {% endif %}
 
-                    {% if user.is_staff and perms.board.add_ban or user.is_staff and perms.board.change_post %}
+                    {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
                         <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
                             {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Ban</a>]{% endif %}
                             {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Warn</a>]{% endif %}
@@ -237,7 +237,7 @@
             <!-- Recent Preview Replies -->
             <div class="index-replies-container">
                 {% for reply_item in item.replies %}
-                    {% include 'board/reply_partial.html' with item=reply_item is_staff=user.is_staff board=board is_index=True %}
+                    {% include 'board/reply_partial.html' with item=reply_item is_staff=user.is_staff can_mod_board=can_mod_board board=board is_index=True %}
                 {% endfor %}
             </div>
         </div>
@@ -276,7 +276,7 @@
                             Delete Post [<label><input type="checkbox" name="file_only"> File</label>]
                             Password <input type="password" name="password" size="8" id="del-password">
                             <input type="submit" value="Delete">
-                            {% if user.is_staff and perms.board.delete_post %}
+                            {% if user.is_staff and can_mod_board and perms.board.delete_post %}
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
                             <label style="margin-left: 8px;">Style:
@@ -309,7 +309,7 @@
     [<a href="#">Top</a>]
 </div>
 
-{% if user.is_staff and perms.board.add_ban %}
+{% if user.is_staff and can_mod_board and perms.board.add_ban %}
 <!-- Mod Ban Dialog -->
 <dialog id="banModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
     <form method="post" action="{% url 'board:mod_ban' board.uri %}">
@@ -333,7 +333,8 @@
             </label>
         </div>
         <div style="margin-bottom: 6px;">
-            <label><input type="checkbox" name="is_global"> Global Ban</label>
+            {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
+            <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
             <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
             <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
         </div>

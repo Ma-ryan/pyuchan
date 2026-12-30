@@ -18,20 +18,22 @@ from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 
-from board.admin import PostAdmin, ReportAdmin, ThreadAdmin, move_thread_admin_action
+from board.admin import BanAdmin, BanAppealAdmin, PostAdmin, ReportAdmin, ThreadAdmin, move_thread_admin_action
 from board.captcha import generate_captcha_challenge
 from board.dnsbl import TOR_CACHE_KEY, is_tor_exit_node
 from board.forms import PostForm
 from board.jxl import parse_jxl_dimensions, validate_jxl_before_decode
-from board.models import AuditLog, Ban, Board, Post, Report, Thread, WordFilter
+from board.models import AuditLog, Ban, BanAppeal, Board, Post, Report, Thread, WordFilter
 from board.parser import parse_post_content
 from board.services import (
+    BannedException,
     ThreadArchivedException,
     ThreadLockedException,
     WordBlockedException,
     create_post,
     delete_post_media,
     hash_ip,
+    hash_ip_subnet,
     prepare_raw_upload,
 )
 from board.tasks import get_video_metadata, process_post_media_task
@@ -1101,3 +1103,199 @@ class PyuchanSecurityAndBugTests(TestCase):
             resp = self.client.get(reverse(name, args=[self.board_a.uri]))
             self.assertEqual(resp.status_code, 200)
             self.assertContains(resp, '<option value="tomorrow">Tomorrow (Dark)</option>')
+
+    # --- 15. Subnet/Range Bans, Board-Scoped Moderators, Ban Appeals, Public Bans & JSON API ---
+
+    def test_subnet_range_bans_ipv4_and_ipv6(self):
+        # /24 IPv4 and /64 IPv6 subnet hashes group same-subnet IPs together
+        self.assertEqual(hash_ip_subnet("198.51.100.10"), hash_ip_subnet("198.51.100.250"))
+        self.assertNotEqual(hash_ip_subnet("198.51.100.10"), hash_ip_subnet("198.51.101.10"))
+        self.assertEqual(hash_ip_subnet("2606:4700:4700:1::1"), hash_ip_subnet("2606:4700:4700:1::abcd"))
+        self.assertNotEqual(hash_ip_subnet("2606:4700:4700:1::1"), hash_ip_subnet("2606:4700:4700:2::1"))
+
+        thread, op, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.15")
+        self.assertEqual(op.ip_subnet_hash, hash_ip_subnet("198.51.100.15"))
+
+        # Issue a /24 range ban via frontend mod_ban endpoint
+        self.client.force_login(self.superuser)
+        resp = self.client.post(
+            reverse("board:mod_ban", args=[self.board_a.uri]),
+            {
+                "post_id": op.id,
+                "reason": "subnet raid",
+                "duration_value": "2",
+                "duration_unit": "days",
+                "is_range_ban": "on",
+            },
+        )
+        self.assertEqual(resp.status_code, 302)
+        ban = Ban.objects.filter(reason="subnet raid").first()
+        self.assertIsNotNone(ban)
+        self.assertTrue(ban.is_range_ban)
+        self.assertEqual(ban.ip_subnet_hash, hash_ip_subnet("198.51.100.15"))
+
+        # Different IP in same /24 is blocked on board_a, while different /24 succeeds
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(BannedException):
+                create_post(board_id=self.board_a.id, thread_id=thread.id, content="blocked neighbor", ip="198.51.100.200")
+            ok_post = create_post(board_id=self.board_a.id, thread_id=thread.id, content="allowed outsider", ip="198.51.101.200")
+            self.assertIsNotNone(ok_post.id)
+
+    def test_board_scoped_moderators_enforced_in_views_and_admin(self):
+        board_mod = User.objects.create_user("mod_a", "moda@example.com", "modpass123", is_staff=True)
+        for model in (Post, Thread, Ban, Report, BanAppeal):
+            ct = ContentType.objects.get_for_model(model)
+            for perm in Permission.objects.filter(content_type=ct):
+                board_mod.user_permissions.add(perm)
+        self.board_a.moderators.add(board_mod)
+
+        thread_a, op_a, reply_a = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.130")
+        thread_b, op_b, _ = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.131")
+
+        self.client.force_login(board_mod)
+
+        # Allowed on assigned board_a (board ban, lock, delete)
+        r_lock_a = self.client.post(reverse("board:mod_toggle_thread", args=[self.board_a.uri, thread_a.id, "lock"]))
+        self.assertEqual(r_lock_a.status_code, 302)
+        thread_a.refresh_from_db()
+        self.assertTrue(thread_a.is_locked)
+
+        # Blocked from issuing a global ban even from assigned board_a
+        r_glob = self.client.post(
+            reverse("board:mod_ban", args=[self.board_a.uri]),
+            {"post_id": op_a.id, "reason": "global attempt", "is_global": "on"},
+        )
+        self.assertEqual(r_glob.status_code, 403)
+
+        # Blocked on unassigned board_b (403)
+        for url, data in [
+            (reverse("board:mod_delete", args=[self.board_b.uri]), {"delete_post": [op_b.id]}),
+            (reverse("board:mod_ban", args=[self.board_b.uri]), {"post_id": op_b.id, "reason": "nope"}),
+            (reverse("board:mod_notice", args=[self.board_b.uri]), {"post_id": op_b.id, "notice_text": "nope"}),
+            (reverse("board:mod_toggle_thread", args=[self.board_b.uri, thread_b.id, "lock"]), {}),
+            (reverse("board:mod_move_thread", args=[self.board_a.uri, thread_a.id]), {"target_board_uri": self.board_b.uri}),
+        ]:
+            resp = self.client.post(url, data)
+            self.assertEqual(resp.status_code, 403, f"Expected 403 for board-scoped mod on {url}")
+
+        # Django Admin querysets are scoped to board_a only
+        site = AdminSite()
+        req = self.rf.get("/admin/")
+        req.user = board_mod
+        self.assertEqual(set(PostAdmin(Post, site).get_queryset(req).values_list("board_id", flat=True)), {self.board_a.id})
+        self.assertEqual(set(ThreadAdmin(Thread, site).get_queryset(req).values_list("board_id", flat=True)), {self.board_a.id})
+
+        # Unassigned board_b page hides mod controls
+        resp_b = self.client.get(reverse("board:index", args=[self.board_b.uri]))
+        self.assertNotContains(resp_b, "Staff Delete")
+
+    def test_ban_appeals_workflow_and_public_ban_list(self):
+        thread, _, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.140")
+        banned_ip = "198.51.100.141"
+        ban = Ban.objects.create(
+            board=self.board_a,
+            ip_hash=hash_ip(banned_ip),
+            ip_subnet_hash=hash_ip_subnet(banned_ip),
+            is_range_ban=True,
+            reason="Publicly visible test ban reason",
+            expires_at=timezone.now() + timedelta(days=5),
+        )
+
+        # Public /bans/ page lists the ban without exposing any IP or subnet hashes
+        bans_resp = self.client.get(reverse("board:public_bans"))
+        self.assertEqual(bans_resp.status_code, 200)
+        self.assertContains(bans_resp, "Publicly visible test ban reason")
+        self.assertContains(bans_resp, "Range")
+        self.assertNotContains(bans_resp, ban.ip_hash)
+        self.assertNotContains(bans_resp, ban.ip_subnet_hash)
+
+        # Unrelated IP cannot submit an appeal for this ban
+        r_unauth = self.client.post(
+            reverse("board:submit_ban_appeal", args=[ban.id]),
+            {"appeal_message": "Not my ban please unban"},
+            REMOTE_ADDR="198.51.101.9",
+        )
+        self.assertEqual(r_unauth.status_code, 403)
+        self.assertEqual(BanAppeal.objects.count(), 0)
+
+        # Matching subnet IP submits appeal cleanly
+        r_appeal = self.client.post(
+            reverse("board:submit_ban_appeal", args=[ban.id]),
+            {"appeal_message": "I share this /24 subnet, please lift the ban."},
+            REMOTE_ADDR="198.51.100.222",
+        )
+        self.assertEqual(r_appeal.status_code, 200)
+        self.assertContains(r_appeal, "Your appeal has been submitted")
+        self.assertEqual(BanAppeal.objects.filter(ban=ban, status="pending").count(), 1)
+
+        # Approving appeal via BanAppealAdmin lifts the ban and logs AuditLog
+        site = AdminSite()
+        aa = BanAppealAdmin(BanAppeal, site)
+        req = self.rf.post("/admin/")
+        req.user = self.superuser
+        with patch.object(aa, "message_user"):
+            aa.approve_appeals(req, BanAppeal.objects.filter(ban=ban))
+
+        ban.refresh_from_db()
+        appeal = BanAppeal.objects.get(ban=ban)
+        self.assertEqual(appeal.status, "approved")
+        self.assertFalse(ban.is_active())
+        self.assertTrue(AuditLog.objects.filter(action="review_appeal").exists())
+
+        # Previously banned IP can now post again
+        with patch("board.services.check_ip_reputation"):
+            new_post = create_post(board_id=self.board_a.id, thread_id=thread.id, content="Unbanned reply", ip="198.51.100.222")
+            self.assertIsNotNone(new_post.id)
+
+    def test_readonly_json_api_endpoints_and_privacy(self):
+        thread, op, reply = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.150", password="secretpw")
+        op.email = "private@example.com"
+        op.subject = "API Test Subject"
+        op.save(update_fields=["email", "subject"])
+
+        # /boards.json
+        r_boards = self.client.get(reverse("board:api_boards"))
+        self.assertEqual(r_boards.status_code, 200)
+        self.assertEqual(r_boards["Access-Control-Allow-Origin"], "*")
+        board_uris = [b["board"] for b in r_boards.json()["boards"]]
+        self.assertIn("a", board_uris)
+
+        # /a/catalog.json
+        r_cat = self.client.get(reverse("board:api_catalog", args=[self.board_a.uri]))
+        self.assertEqual(r_cat.status_code, 200)
+        cat_pages = r_cat.json()
+        self.assertEqual(cat_pages[0]["page"], 1)
+        self.assertEqual(cat_pages[0]["threads"][0]["sub"], "API Test Subject")
+        self.assertEqual(cat_pages[0]["threads"][0]["replies"], 1)
+
+        # /a/threads.json
+        r_threads = self.client.get(reverse("board:api_threads", args=[self.board_a.uri]))
+        self.assertEqual(r_threads.status_code, 200)
+        self.assertEqual(r_threads.json()[0]["threads"][0]["no"], op.post_num)
+
+        # /a/1.json and out-of-range /a/99.json
+        r_p1 = self.client.get(reverse("board:api_page", args=[self.board_a.uri, 1]))
+        self.assertEqual(r_p1.status_code, 200)
+        self.assertEqual(len(r_p1.json()["threads"][0]["posts"]), 2)
+        self.assertEqual(self.client.get(reverse("board:api_page", args=[self.board_a.uri, 99])).status_code, 404)
+
+        # /a/res/<thread_id>.json — verify schema and ensure NO private fields leak
+        r_thread = self.client.get(reverse("board:api_thread", args=[self.board_a.uri, thread.id]))
+        self.assertEqual(r_thread.status_code, 200)
+        posts_json = r_thread.json()["posts"]
+        self.assertEqual(len(posts_json), 2)
+        self.assertEqual(posts_json[0]["resto"], 0)
+        self.assertEqual(posts_json[1]["resto"], op.post_num)
+        raw_text = r_thread.content.decode()
+        for secret_val in (op.ip_hash, op.ip_subnet_hash, "private@example.com", "secretpw"):
+            self.assertNotIn(secret_val, raw_text)
+        for forbidden_key in ("ip_hash", "ip_subnet_hash", "password", "email"):
+            self.assertNotIn(forbidden_key, posts_json[0])
+
+        # /a/archive.json
+        thread.is_archived = True
+        thread.archived_at = timezone.now()
+        thread.save(update_fields=["is_archived", "archived_at"])
+        r_arch = self.client.get(reverse("board:api_archive", args=[self.board_a.uri]))
+        self.assertEqual(r_arch.status_code, 200)
+        self.assertEqual(r_arch.json()[0]["thread_id"], thread.id)

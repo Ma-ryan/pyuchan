@@ -24,6 +24,9 @@
             <label style="display: inline-flex; align-items: center; gap: 4px; color: var(--body-fg); cursor: pointer;">
                 {{ form.is_global }} Global Ban (All boards)
             </label>
+            <label style="margin-left: 16px; display: inline-flex; align-items: center; gap: 4px; color: var(--body-fg); cursor: pointer;">
+                {{ form.is_range_ban }} Range Ban (/24 IPv4 or /64 IPv6)
+            </label>
         </div>
 
         <div class="form-row" style="padding: 8px 0;">

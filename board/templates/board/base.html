@@ -34,7 +34,7 @@
     <!-- Top Global Board Strip -->
     <div class="board-nav-strip" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
         <div>
-            [ <a href="/">home</a> ]
+            [ <a href="/">home</a> / <a href="{% url 'board:public_bans' %}">bans</a> ]
             {% if all_boards %}
                 [
                 {% for b in all_boards %}
@@ -73,7 +73,7 @@
 
     <!-- Centered Global Board Nav Strip -->
     <div class="board-nav-strip bottom-nav">
-        [ <a href="/">home</a> ]
+        [ <a href="/">home</a> / <a href="{% url 'board:public_bans' %}">bans</a> ]
         {% if all_boards %}
             [
             {% for b in all_boards %}
@@ -90,7 +90,7 @@
     </div>
 
     <!-- Global Staff Modals -->
-    {% if user.is_staff and perms.board.change_post and board %}
+    {% if user.is_staff and can_mod_board and perms.board.change_post and board %}
     <!-- Public Staff Notice / Warning Dialog -->
     <dialog id="noticeModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
         <form method="post" action="{% url 'board:mod_notice' board.uri %}">

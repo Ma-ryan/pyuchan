@@ -1,6 +1,7 @@
 from datetime import timedelta
 from django import forms
 from django.contrib import admin, messages
+from django.core.exceptions import PermissionDenied
 from django.shortcuts import render
 from django.urls import reverse
 from django.utils import timezone
@@ -10,8 +11,14 @@ from django.db.models import F, Q
 from django.db.models.functions import Greatest
 
 from .conf import DEFAULT_BAN_DURATION_DAYS, MAX_BAN_DURATION_DAYS
-from .models import Board, Thread, Post, Ban, Report, BannedFile, WordFilter, AuditLog
-from .services import delete_post_media, log_staff_action, move_thread_to_board
+from .models import Board, Thread, Post, Ban, BanAppeal, Report, BannedFile, WordFilter, AuditLog
+from .services import (
+    delete_post_media,
+    get_scoped_board_ids,
+    log_staff_action,
+    move_thread_to_board,
+    user_can_issue_global_ban,
+)
 
 
 class MoveThreadForm(forms.Form):
@@ -25,8 +32,12 @@ class MoveThreadForm(forms.Form):
 
 @admin.action(description="Move selected thread(s) to another board...", permissions=['change'])
 def move_thread_admin_action(modeladmin, request, queryset):
+    scoped_ids = get_scoped_board_ids(request.user)
+    allowed_boards = Board.objects.filter(id__in=scoped_ids) if scoped_ids is not None else Board.objects.all()
+
     if 'apply' in request.POST:
         form = MoveThreadForm(request.POST)
+        form.fields['destination_board'].queryset = allowed_boards
         if form.is_valid():
             dest_board = form.cleaned_data['destination_board']
             moved_count = 0
@@ -42,6 +53,7 @@ def move_thread_admin_action(modeladmin, request, queryset):
             return None
     else:
         form = MoveThreadForm(initial={'_selected_action': queryset.values_list('pk', flat=True)})
+        form.fields['destination_board'].queryset = allowed_boards
 
     return render(
         request,
@@ -57,6 +69,13 @@ class AuditLogAdmin(admin.ModelAdmin):
     search_fields = ('details', 'target_ip_hash', 'staff_user__username')
     readonly_fields = ('staff_user', 'board', 'action', 'details', 'target_post_num', 'target_ip_hash', 'created_at')
     list_select_related = ('staff_user', 'board')
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
 
     def short_details(self, obj):
         return (obj.details[:80] + '...') if len(obj.details) > 80 else obj.details
@@ -111,6 +130,13 @@ class ReportAdmin(admin.ModelAdmin):
     search_fields = ('reason', 'post__content', 'post__post_num')
     actions = ['clear_reports', 'delete_reported_posts']
     list_select_related = ('board', 'post')
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
 
     def board_link(self, obj):
         return f"/{obj.board.uri}/"
@@ -201,6 +227,7 @@ class MassBanForm(forms.Form):
     )
     is_permanent = forms.BooleanField(required=False, label="Permanent")
     is_global = forms.BooleanField(required=False, initial=False, label="Global Ban")
+    is_range_ban = forms.BooleanField(required=False, initial=False, label="Range Ban (/24 IPv4 or /64 IPv6)")
     delete_posts = forms.BooleanField(required=False, initial=True, label="Delete Selected Posts")
 
 
@@ -219,7 +246,8 @@ def mass_ban_action(modeladmin, request, queryset):
             # of silently creating a permanent ban.
             duration_val = form.cleaned_data['duration_value'] or DEFAULT_BAN_DURATION_DAYS
             duration_unit = form.cleaned_data['duration_unit'] or 'days'
-            is_global = form.cleaned_data['is_global']
+            is_global = form.cleaned_data['is_global'] and user_can_issue_global_ban(request.user)
+            is_range = form.cleaned_data['is_range_ban']
             delete_posts = form.cleaned_data['delete_posts'] and request.user.has_perm('board.delete_post')
 
             max_delta = timedelta(days=MAX_BAN_DURATION_DAYS)
@@ -242,22 +270,27 @@ def mass_ban_action(modeladmin, request, queryset):
                 for post in queryset.select_related('board', 'thread'):
                     p_num = post.post_num
                     p_ip = post.ip_hash
+                    p_sub = post.ip_subnet_hash
                     p_board = post.board
-                    if p_ip:
+                    use_range = is_range and bool(p_sub)
+                    if use_range or p_ip:
                         Ban.objects.create(
                             board=None if is_global else p_board,
                             ip_hash=p_ip,
+                            ip_subnet_hash=p_sub if use_range else "",
+                            is_range_ban=use_range,
                             reason=reason,
                             expires_at=expires_at,
                             staff_user=request.user
                         )
                         bans_created += 1
                         scope_str = "Global" if is_global else f"/{p_board.uri}/"
+                        kind_str = "range " if use_range else ""
                         log_staff_action(
                             staff_user=request.user,
                             action='ban_user',
                             board=None if is_global else p_board,
-                            details=f"Issued {dur_str} mass ban [{scope_str}]. Reason: '{reason}'",
+                            details=f"Issued {dur_str} mass {kind_str}ban [{scope_str}]. Reason: '{reason}'",
                             post_num=p_num,
                             ip_hash=p_ip,
                         )
@@ -316,7 +349,21 @@ class BoardAdmin(admin.ModelAdmin):
     list_display_links = ('uri', 'title')
     list_editable = ('bump_limit', 'max_pages')
     search_fields = ('uri', 'title')
+    filter_horizontal = ('moderators',)
     ordering = ('uri',)
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(id__in=scoped_ids)
+        return qs
+
+    def get_readonly_fields(self, request, obj=None):
+        readonly = list(super().get_readonly_fields(request, obj))
+        if not request.user.is_superuser and 'moderators' not in readonly:
+            readonly.append('moderators')
+        return readonly
 
 
 class PostInline(admin.TabularInline):
@@ -350,6 +397,20 @@ class ThreadAdmin(admin.ModelAdmin):
     list_select_related = ('board',)
     inlines = [PostInline]
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'board':
+            scoped_ids = get_scoped_board_ids(request.user)
+            if scoped_ids is not None:
+                kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
     @admin.action(description="Toggle sticky status", permissions=['change'])
     def toggle_sticky(self, request, queryset):
         for thread in queryset.select_related('board'):
@@ -381,11 +442,18 @@ class ThreadAdmin(admin.ModelAdmin):
 class PostAdmin(admin.ModelAdmin):
     list_display = ('id', 'board_link', 'post_num', 'is_op', 'author_display', 'short_content', 'media_preview', 'ip_hash', 'created_at')
     list_filter = ('board', 'is_op', 'created_at')
-    search_fields = ('post_num', 'content', 'ip_hash', 'file_hash', 'name', 'tripcode')
-    readonly_fields = ('board', 'thread', 'post_num', 'is_op', 'ip_hash', 'file_hash', 'created_at', 'media_preview')
+    search_fields = ('post_num', 'content', 'ip_hash', 'ip_subnet_hash', 'file_hash', 'name', 'tripcode')
+    readonly_fields = ('board', 'thread', 'post_num', 'is_op', 'ip_hash', 'ip_subnet_hash', 'file_hash', 'created_at', 'media_preview')
     ordering = ('-created_at',)
     list_select_related = ('board', 'thread')
     actions = [mass_ban_action, 'delete_all_by_same_ip_hash', 'ban_ip_hash_3_days']
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
 
     def board_link(self, instance):
         return f"/{instance.board.uri}/"
@@ -492,8 +560,8 @@ class PostAdmin(admin.ModelAdmin):
 
     @admin.action(description="BAN: Issue 3-day global ban to selected poster(s)", permissions=['change'])
     def ban_ip_hash_3_days(self, request, queryset):
-        if not request.user.has_perm('board.add_ban'):
-            self.message_user(request, "You do not have permission to issue bans.", messages.ERROR)
+        if not user_can_issue_global_ban(request.user):
+            self.message_user(request, "You do not have permission to issue global bans.", messages.ERROR)
             return
 
         ip_hashes = set(queryset.exclude(ip_hash="").values_list('ip_hash', flat=True))
@@ -536,7 +604,11 @@ class PostAdmin(admin.ModelAdmin):
 
         deleted_thread_ids = set()
         with transaction.atomic():
-            matching_posts = list(Post.objects.filter(ip_hash__in=ip_hashes).select_related('board', 'thread'))
+            matching_qs = Post.objects.filter(ip_hash__in=ip_hashes).select_related('board', 'thread')
+            scoped_ids = get_scoped_board_ids(request.user)
+            if scoped_ids is not None:
+                matching_qs = matching_qs.filter(board_id__in=scoped_ids)
+            matching_posts = list(matching_qs)
             for post in matching_posts:
                 if post.thread_id in deleted_thread_ids:
                     continue
@@ -577,14 +649,48 @@ class PostAdmin(admin.ModelAdmin):
 
 @admin.register(Ban)
 class BanAdmin(admin.ModelAdmin):
-    list_display = ('ip_hash_short', 'board', 'reason', 'created_at', 'expires_at', 'is_active_status')
-    list_filter = ('board', 'created_at')
-    search_fields = ('ip_hash', 'reason')
+    list_display = ('ip_hash_short', 'ban_type', 'board', 'reason', 'created_at', 'expires_at', 'is_active_status')
+    list_filter = ('board', 'is_range_ban', 'created_at')
+    search_fields = ('ip_hash', 'ip_subnet_hash', 'reason')
     list_select_related = ('board', 'staff_user')
 
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'board':
+            scoped_ids = get_scoped_board_ids(request.user)
+            if scoped_ids is not None:
+                kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and 'board' in form.base_fields:
+            form.base_fields['board'].required = True
+        return form
+
+    def save_model(self, request, obj, form, change):
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and (obj.board_id is None or obj.board_id not in scoped_ids):
+            raise PermissionDenied("Board-scoped moderators can only manage bans on their assigned boards.")
+        if not change and not obj.staff_user_id:
+            obj.staff_user = request.user
+        super().save_model(request, obj, form, change)
+
+    def ban_type(self, obj):
+        return "Range (/24 / /64)" if obj.is_range_ban else "Single IP"
+    ban_type.short_description = "Type"
+
     def ip_hash_short(self, obj):
-        return obj.ip_hash[:12] + "..."
-    ip_hash_short.short_description = "IP Hash"
+        ident = obj.ip_subnet_hash if obj.is_range_ban else obj.ip_hash
+        return (ident[:12] + "...") if ident else "-"
+    ip_hash_short.short_description = "IP / Subnet Hash"
 
     def is_active_status(self, obj):
         return obj.is_active()
@@ -613,3 +719,137 @@ class BanAdmin(admin.ModelAdmin):
                 ip_hash=ban.ip_hash,
             )
         super().delete_queryset(request, queryset)
+
+
+@admin.register(BanAppeal)
+class BanAppealAdmin(admin.ModelAdmin):
+    list_display = ('id', 'ban_scope', 'ban_reason', 'short_message', 'status', 'reviewed_by', 'created_at')
+    list_filter = ('status', 'ban__board', 'created_at')
+    search_fields = ('message', 'staff_response', 'ban__reason', 'ip_hash')
+    readonly_fields = ('ban', 'ip_hash', 'message', 'created_at', 'reviewed_by', 'reviewed_at')
+    list_select_related = ('ban', 'ban__board', 'reviewed_by')
+    actions = ['approve_appeals', 'deny_appeals']
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(ban__board_id__in=scoped_ids)
+        return qs
+
+    def has_add_permission(self, request):
+        return False
+
+    def save_model(self, request, obj, form, change):
+        prev_status = None
+        if change and obj.pk:
+            prev_status = BanAppeal.objects.filter(pk=obj.pk).values_list('status', flat=True).first()
+
+        now = timezone.now()
+        with transaction.atomic():
+            if obj.status == 'approved' and prev_status != 'approved':
+                if not request.user.has_perm('board.change_ban'):
+                    raise PermissionDenied("You do not have permission to modify bans.")
+                obj.reviewed_by = request.user
+                obj.reviewed_at = now
+                if not obj.staff_response:
+                    obj.staff_response = "Appeal approved; ban lifted."
+                super().save_model(request, obj, form, change)
+                obj.ban.expires_at = now
+                obj.ban.save(update_fields=['expires_at'])
+                scope_str = f"/{obj.ban.board.uri}/" if obj.ban.board else "Global"
+                log_staff_action(
+                    staff_user=request.user,
+                    action='review_appeal',
+                    board=obj.ban.board,
+                    details=f"Approved appeal #{obj.id} and lifted {scope_str} ban #{obj.ban_id}",
+                    ip_hash=obj.ban.ip_hash,
+                )
+            elif obj.status == 'denied' and prev_status != 'denied':
+                obj.reviewed_by = request.user
+                obj.reviewed_at = now
+                if not obj.staff_response:
+                    obj.staff_response = "Appeal denied."
+                super().save_model(request, obj, form, change)
+                log_staff_action(
+                    staff_user=request.user,
+                    action='review_appeal',
+                    board=obj.ban.board,
+                    details=f"Denied appeal #{obj.id} for ban #{obj.ban_id}",
+                    ip_hash=obj.ban.ip_hash,
+                )
+            else:
+                super().save_model(request, obj, form, change)
+
+    def ban_scope(self, obj):
+        return f"/{obj.ban.board.uri}/" if obj.ban.board else "GLOBAL"
+    ban_scope.short_description = "Scope"
+
+    def ban_reason(self, obj):
+        return obj.ban.reason[:60]
+    ban_reason.short_description = "Ban Reason"
+
+    def short_message(self, obj):
+        return (obj.message[:80] + "...") if len(obj.message) > 80 else obj.message
+    short_message.short_description = "Appeal"
+
+    @admin.action(description="Approve selected appeal(s) and lift ban", permissions=['change'])
+    def approve_appeals(self, request, queryset):
+        if not request.user.has_perm('board.change_ban'):
+            self.message_user(request, "You do not have permission to modify bans.", messages.ERROR)
+            return
+
+        now = timezone.now()
+        approved = 0
+        with transaction.atomic():
+            for appeal in queryset.select_related('ban', 'ban__board'):
+                if appeal.status != 'pending':
+                    continue
+                appeal.status = 'approved'
+                appeal.reviewed_by = request.user
+                appeal.reviewed_at = now
+                if not appeal.staff_response:
+                    appeal.staff_response = "Appeal approved; ban lifted."
+                appeal.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'staff_response'])
+
+                # Expire the ban immediately while preserving Ban + BanAppeal audit history
+                appeal.ban.expires_at = now
+                appeal.ban.save(update_fields=['expires_at'])
+
+                scope_str = f"/{appeal.ban.board.uri}/" if appeal.ban.board else "Global"
+                log_staff_action(
+                    staff_user=request.user,
+                    action='review_appeal',
+                    board=appeal.ban.board,
+                    details=f"Approved appeal #{appeal.id} and lifted {scope_str} ban #{appeal.ban_id}",
+                    ip_hash=appeal.ban.ip_hash,
+                )
+                approved += 1
+
+        self.message_user(request, f"Approved {approved} appeal(s) and lifted the associated ban(s).")
+
+    @admin.action(description="Deny selected appeal(s)", permissions=['change'])
+    def deny_appeals(self, request, queryset):
+        now = timezone.now()
+        denied = 0
+        with transaction.atomic():
+            for appeal in queryset.select_related('ban', 'ban__board'):
+                if appeal.status != 'pending':
+                    continue
+                appeal.status = 'denied'
+                appeal.reviewed_by = request.user
+                appeal.reviewed_at = now
+                if not appeal.staff_response:
+                    appeal.staff_response = "Appeal denied."
+                appeal.save(update_fields=['status', 'reviewed_by', 'reviewed_at', 'staff_response'])
+
+                log_staff_action(
+                    staff_user=request.user,
+                    action='review_appeal',
+                    board=appeal.ban.board,
+                    details=f"Denied appeal #{appeal.id} for ban #{appeal.ban_id}",
+                    ip_hash=appeal.ban.ip_hash,
+                )
+                denied += 1
+
+        self.message_user(request, f"Denied {denied} appeal(s).")

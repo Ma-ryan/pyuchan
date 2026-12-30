@@ -1,5 +1,5 @@
 from django.urls import path
-from . import views
+from . import api, views
 
 app_name = 'board'
 
@@ -7,8 +7,18 @@ urlpatterns = [
     # Root route: redirects '/' to the first available board
     path('', views.root_index, name='root'),
 
+    # Read-only 4chan-compatible JSON API
+    path('boards.json', api.api_boards, name='api_boards'),
+    path('<slug:uri>/catalog.json', api.api_catalog, name='api_catalog'),
+    path('<slug:uri>/threads.json', api.api_threads, name='api_threads'),
+    path('<slug:uri>/<int:page>.json', api.api_page, name='api_page'),
+    path('<slug:uri>/res/<int:thread_id>.json', api.api_thread, name='api_thread'),
+    path('<slug:uri>/archive.json', api.api_archive, name='api_archive'),
+
     # Utility endpoints
     path('captcha/', views.captcha_image, name='captcha_image'),
+    path('bans/', views.public_bans, name='public_bans'),
+    path('appeal/<int:ban_id>/', views.submit_ban_appeal, name='submit_ban_appeal'),
 
     # Board views
     path('<slug:uri>/', views.board_index, name='index'),

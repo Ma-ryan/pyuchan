@@ -21,6 +21,7 @@ class AuditLog(models.Model):
         ('word_filter_create', 'Create Word Filter'),
         ('clear_report', 'Clear Report'),
         ('attach_notice', 'Attach Public Notice'),
+        ('review_appeal', 'Review Ban Appeal'),
     ]
 
     staff_user = models.ForeignKey(
@@ -125,6 +126,12 @@ class Board(models.Model):
     last_post_number = models.PositiveIntegerField(default=0)
     bump_limit = models.PositiveSmallIntegerField(default=300)
     max_pages = models.PositiveSmallIntegerField(default=10)
+    moderators = models.ManyToManyField(
+        settings.AUTH_USER_MODEL,
+        blank=True,
+        related_name='moderated_boards',
+        help_text="Assign staff users to scope their moderation permissions to specific boards. Staff with no assigned boards retain global moderation access.",
+    )
 
     def __str__(self):
         return f"/{self.uri}/ - {self.title}"
@@ -163,6 +170,7 @@ class Post(models.Model):
     content = models.TextField(blank=True, default="")
 
     ip_hash = models.CharField(max_length=64, db_index=True)
+    ip_subnet_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
 
     image = models.FileField(upload_to='src/', blank=True, null=True)
     thumbnail = models.FileField(upload_to='thumb/', blank=True, null=True)
@@ -281,7 +289,9 @@ class Post(models.Model):
 
 class Ban(models.Model):
     board = models.ForeignKey(Board, on_delete=models.CASCADE, null=True, blank=True, related_name='bans')
-    ip_hash = models.CharField(max_length=64, db_index=True)
+    ip_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    ip_subnet_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    is_range_ban = models.BooleanField(default=False, db_index=True)
     reason = models.TextField(blank=True, default="Rule violation")
     created_at = models.DateTimeField(default=timezone.now)
     expires_at = models.DateTimeField(null=True, blank=True, db_index=True)
@@ -290,6 +300,7 @@ class Ban(models.Model):
     class Meta:
         indexes = [
             models.Index(fields=['ip_hash', 'expires_at']),
+            models.Index(fields=['ip_subnet_hash', 'is_range_ban', 'expires_at']),
         ]
 
     def is_active(self):
@@ -299,4 +310,38 @@ class Ban(models.Model):
 
     def __str__(self):
         scope = self.board.uri if self.board else "GLOBAL"
-        return f"Ban [{scope}] {self.ip_hash[:10]}... Reason: {self.reason}"
+        kind = "RANGE" if self.is_range_ban else "IP"
+        ident = (self.ip_subnet_hash if self.is_range_ban else self.ip_hash)[:10]
+        return f"Ban [{scope}/{kind}] {ident}... Reason: {self.reason}"
+
+
+class BanAppeal(models.Model):
+    STATUS_CHOICES = [
+        ('pending', 'Pending'),
+        ('approved', 'Approved (Unbanned)'),
+        ('denied', 'Denied'),
+    ]
+
+    ban = models.ForeignKey(Ban, on_delete=models.CASCADE, related_name='appeals')
+    ip_hash = models.CharField(max_length=64, db_index=True)
+    message = models.TextField(max_length=1000)
+    status = models.CharField(max_length=16, choices=STATUS_CHOICES, default='pending', db_index=True)
+    staff_response = models.CharField(max_length=500, blank=True, default="")
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_appeals',
+    )
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['ban', 'status']),
+        ]
+
+    def __str__(self):
+        return f"Appeal #{self.id} for Ban #{self.ban_id} [{self.status}]"

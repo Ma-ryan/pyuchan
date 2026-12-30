@@ -40,13 +40,15 @@ from .conf import (
 )
 from .dnsbl import ProxyBlockedException
 from .forms import PostForm
-from .models import Board, Thread, Post, Ban, BannedFile
+from .models import Board, Thread, Post, Ban, BanAppeal, BannedFile
 from .parser import parse_post_content, build_quote_resolver_map
 from .services import (
+    ban_matches_ip,
     create_post,
     create_post_report,
     delete_post_media,
     delete_post_or_file,
+    hash_ip,
     BannedException,
     BannedFileException,
     DuplicateFileException,
@@ -58,6 +60,8 @@ from .services import (
     ThreadArchivedException,
     log_staff_action,
     move_thread_to_board,
+    user_can_issue_global_ban,
+    user_can_moderate_board,
 )
 
 MAX_DELETION_PASSWORD_LENGTH = 32
@@ -147,8 +151,9 @@ def is_staff_check(user):
 def require_staff_permission(perm: str):
     """
     Ensures the requester is an authenticated staff member holding the
-    required Django permission (superusers satisfy all permissions).
-    Returns 403 Forbidden for authenticated users lacking the permission.
+    required Django permission AND authorized to moderate the board named
+    by 'uri' (when present in URL kwargs).
+    Returns 403 Forbidden for authenticated users lacking permission or scope.
     """
     def decorator(view_func):
         @wraps(view_func)
@@ -157,6 +162,11 @@ def require_staff_permission(perm: str):
                 return redirect(f"{reverse('admin:login')}?next={request.get_full_path()}")
             if not (request.user.is_staff and request.user.has_perm(perm)):
                 return HttpResponseForbidden("You do not have permission to perform this moderation action.")
+            uri = kwargs.get('uri')
+            if uri:
+                board = get_object_or_404(Board, uri=uri)
+                if not user_can_moderate_board(request.user, board, perm):
+                    return HttpResponseForbidden("You are not assigned to moderate this board.")
             return view_func(request, *args, **kwargs)
         return _wrapped
     return decorator
@@ -188,6 +198,7 @@ def robots_txt(request):
         "User-agent: *",
         "Disallow: /admin/",
         "Disallow: /captcha/",
+        "Disallow: /appeal/",
         "Disallow: /*/mod/",
         "Disallow: /*/delete/",
         "Disallow: /*/report/",
@@ -202,6 +213,71 @@ def root_index(request):
     return render(request, 'board/base.html', {'board': None})
 
 
+def public_bans(request):
+    """
+    Publicly visible, privacy-preserving ban log (never exposes IP or subnet hashes).
+    """
+    bans_qs = Ban.objects.select_related('board').order_by('-created_at', '-id')
+    raw_page = request.GET.get('page', '1')
+    try:
+        page_num = int(raw_page)
+    except (ValueError, TypeError):
+        page_num = 1
+    if page_num < 1:
+        raise Http404("Page does not exist.")
+
+    paginator = Paginator(bans_qs, 50)
+    try:
+        page_obj = paginator.page(page_num)
+    except EmptyPage:
+        if page_num > 1:
+            raise Http404("Page does not exist.")
+        page_obj = paginator.page(1)
+
+    return render(request, 'board/bans.html', {
+        'board': None,
+        'page_obj': page_obj,
+    })
+
+
+@require_POST
+def submit_ban_appeal(request, ban_id):
+    ban = get_object_or_404(Ban.objects.select_related('board'), id=ban_id)
+    client_ip = get_client_ip(request)
+
+    if not ban_matches_ip(ban, client_ip):
+        return HttpResponseForbidden("You can only appeal an active ban affecting your connection.")
+
+    board = ban.board or Board.objects.order_by('uri').first()
+    message_text = request.POST.get('appeal_message', '').strip()[:1000]
+    appeal_error = ""
+    appeal_success = ""
+
+    existing_pending = ban.appeals.filter(status='pending').first()
+    if existing_pending:
+        appeal_error = "You already have a pending appeal for this ban."
+    elif ban.appeals.count() >= 2:
+        appeal_error = "Maximum number of appeals reached for this ban."
+    elif len(message_text) < 5:
+        appeal_error = "Please enter at least 5 characters explaining your appeal."
+    else:
+        BanAppeal.objects.create(
+            ban=ban,
+            ip_hash=hash_ip(client_ip),
+            message=message_text,
+        )
+        appeal_success = "Your appeal has been submitted for staff review."
+
+    latest_appeal = ban.appeals.first()
+    return render(request, 'board/banned.html', {
+        'board': board,
+        'ban': ban,
+        'latest_appeal': latest_appeal,
+        'appeal_error': appeal_error,
+        'appeal_success': appeal_success,
+    }, status=200)
+
+
 @require_POST
 @require_staff_permission('board.change_thread')
 def mod_move_thread(request, uri, thread_id):
@@ -209,6 +285,10 @@ def mod_move_thread(request, uri, thread_id):
     get_object_or_404(Thread, id=thread_id, board__uri=uri)
 
     target_uri = request.POST.get('target_board_uri', '').strip()
+    dest_board = Board.objects.filter(uri=target_uri).first()
+    if dest_board and not user_can_moderate_board(request.user, dest_board, 'board.change_thread'):
+        return HttpResponseForbidden("You are not assigned to moderate the destination board.")
+
     ok, msg, moved_id = move_thread_to_board(thread_id, target_uri, request.user)
 
     if ok:
@@ -423,6 +503,7 @@ def thread_updates(request, uri, thread_id):
     op_post = thread.posts.filter(is_op=True).first()
     op_num = op_post.post_num if op_post else None
     is_staff = is_staff_check(request.user)
+    can_mod_board = user_can_moderate_board(request.user, thread.board)
 
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
 
@@ -447,6 +528,7 @@ def thread_updates(request, uri, thread_id):
         html_payload += render_to_string('board/reply_partial.html', {
             'item': item,
             'is_staff': is_staff,
+            'can_mod_board': can_mod_board,
             'board': thread.board,
             'is_index': is_index,
         }, request=request)
@@ -704,12 +786,20 @@ def mod_ban_user(request, uri):
     reason = (request.POST.get('reason', 'Rule violation').strip() or 'Rule violation')[:500]
     is_global = request.POST.get('is_global') == 'on'
     is_permanent = request.POST.get('is_permanent') == 'on'
+    is_range_ban = request.POST.get('is_range_ban') == 'on'
+
+    if is_global and not user_can_issue_global_ban(request.user):
+        return HttpResponseForbidden("Board-scoped moderators cannot issue global bans.")
 
     if not post_id.isdigit():
         raise Http404("Invalid post ID.")
     post = get_object_or_404(Post, id=post_id, board=board)
 
-    if not post.ip_hash:
+    if is_range_ban:
+        if not post.ip_subnet_hash:
+            messages.error(request, f"Cannot range-ban poster of No. {post.post_num}: no subnet hash recorded.")
+            return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+    elif not post.ip_hash:
         messages.error(request, f"Cannot ban poster of No. {post.post_num}: no IP hash recorded.")
         return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
 
@@ -750,17 +840,20 @@ def mod_ban_user(request, uri):
         Ban.objects.create(
             board=None if is_global else board,
             ip_hash=post.ip_hash,
+            ip_subnet_hash=post.ip_subnet_hash if is_range_ban else "",
+            is_range_ban=is_range_ban,
             reason=reason,
             expires_at=expires,
             staff_user=request.user
         )
 
         scope_str = "Global" if is_global else f"/{board.uri}/"
+        kind_str = "range " if is_range_ban else ""
         log_staff_action(
             staff_user=request.user,
             action='ban_user',
             board=board if not is_global else None,
-            details=f"Issued {dur_str} ban [{scope_str}]. Reason: '{reason}'",
+            details=f"Issued {dur_str} {kind_str}ban [{scope_str}]. Reason: '{reason}'",
             post_num=post.post_num,
             ip_hash=post.ip_hash
         )
@@ -926,6 +1019,7 @@ def board_index(request, uri, page=1):
                 return render(request, 'board/banned.html', {
                     'board': board,
                     'ban': e.ban,
+                    'latest_appeal': e.ban.appeals.first(),
                 }, status=403)
             except (
                 CooldownException,
@@ -1060,6 +1154,8 @@ def board_index(request, uri, page=1):
         'has_next_page': has_next_page,
         'form': form,
         'captcha_token': captcha_token,
+        'can_mod_board': user_can_moderate_board(request.user, board),
+        'can_global_ban': user_can_issue_global_ban(request.user),
     })
 
 
@@ -1122,6 +1218,7 @@ def thread_detail(request, uri, thread_id):
                 return render(request, 'board/banned.html', {
                     'board': board,
                     'ban': e.ban,
+                    'latest_appeal': e.ban.appeals.first(),
                 }, status=403)
             except (ThreadLockedException, ThreadArchivedException) as e:
                 if is_ajax:
@@ -1193,4 +1290,6 @@ def thread_detail(request, uri, thread_id):
         'posts': rendered_posts,
         'form': form,
         'captcha_token': captcha_token,
+        'can_mod_board': user_can_moderate_board(request.user, board),
+        'can_global_ban': user_can_issue_global_ban(request.user),
     })
