@@ -19,6 +19,19 @@ _APP_CSP = (
     "object-src 'none'; "
     "base-uri 'self'; "
     "form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+
+_ADMIN_CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "media-src 'self'; "
+    "font-src 'self'; "
+    "object-src 'none'; "
+    "base-uri 'self'; "
+    "form-action 'self'; "
     "frame-ancestors 'none'"
 )
 
@@ -28,6 +41,8 @@ class SecurityHeadersMiddleware:
     Applies baseline Content-Security-Policy and media sandboxing headers.
     Uploaded files served through Django (e.g. in development) receive a strict
     sandbox CSP, nosniff, and attachment disposition for non-image/video types.
+    Public pages allow same-origin framing for /frames/, while /admin/ and
+    /media/ remain strictly non-frameable (DENY / frame-ancestors 'none').
     """
     def __init__(self, get_response):
         self.get_response = get_response
@@ -45,8 +60,13 @@ class SecurityHeadersMiddleware:
                 raw_name = os.path.basename(request.path)
                 safe_name = re.sub(r'[^A-Za-z0-9._-]', '_', raw_name) or 'download'
                 response['Content-Disposition'] = f'attachment; filename="{safe_name}"'
+        elif request.path.startswith('/admin/'):
+            response.setdefault('X-Content-Type-Options', 'nosniff')
+            response['X-Frame-Options'] = 'DENY'
+            response.setdefault('Content-Security-Policy', _ADMIN_CSP)
         else:
             response.setdefault('X-Content-Type-Options', 'nosniff')
+            response.setdefault('X-Frame-Options', 'SAMEORIGIN')
             response.setdefault('Content-Security-Policy', _APP_CSP)
 
         return response

@@ -4,6 +4,7 @@ import io
 import ipaddress
 import os
 import re
+import time
 from collections import defaultdict
 from datetime import timedelta
 
@@ -12,9 +13,11 @@ from django.core.cache import cache, caches
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.db import transaction
-from django.db.models import Q, F
+from django.db.models import Q, F, Sum
 from django.db.models.functions import Greatest
 from django.utils import timezone
+from django.utils.html import escape
+from django.utils.safestring import mark_safe
 from django.contrib.auth.hashers import make_password, check_password
 from PIL import Image, ImageOps
 
@@ -38,7 +41,7 @@ from .conf import (
 from .dnsbl import check_ip_reputation, ProxyBlockedException
 from .image_meta import strip_jpeg_metadata, strip_webp_metadata
 from .jxl import strip_jxl_metadata
-from .models import Ban, BanAppeal, Board, Post, Thread, Report, BannedFile, WordFilter, AuditLog
+from .models import Ban, BanAppeal, Board, HomepageConfig, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
 from .tripcode import MAX_NAME_LENGTH, parse_name_field
 
@@ -868,3 +871,166 @@ def create_post(
     finally:
         if acquired_lock and lock_key:
             sec_cache.delete(lock_key)
+
+
+# --- Homepage Stats, Active Visitors & Safe Rich Text ---
+
+ACTIVE_VISITOR_WINDOW_SECONDS = 900  # 15 minutes
+ACTIVE_VISITORS_CACHE_KEY = "hp_active_visitors_v1"
+_MAX_TRACKED_VISITORS = 100_000
+
+
+def record_active_visitor(ip: str) -> None:
+    """
+    Records an anonymous, privacy-preserving active visitor ping in cache for
+    the homepage 'Current Users' stat. Never stores plaintext IPs.
+    """
+    if not ip:
+        return
+    short_h = hash_ip(ip)[:16]
+    if not short_h:
+        return
+    # Avoid rewriting the shared dict more than once per minute per visitor.
+    if not cache.add(f"hp_vis_mark:{short_h}", 1, timeout=60):
+        return
+
+    now = time.time()
+    cutoff = now - ACTIVE_VISITOR_WINDOW_SECONDS
+    visitors = cache.get(ACTIVE_VISITORS_CACHE_KEY)
+    if not isinstance(visitors, dict):
+        visitors = {}
+    else:
+        visitors = {k: ts for k, ts in visitors.items() if ts >= cutoff}
+
+    if len(visitors) < _MAX_TRACKED_VISITORS or short_h in visitors:
+        visitors[short_h] = now
+    cache.set(ACTIVE_VISITORS_CACHE_KEY, visitors, timeout=ACTIVE_VISITOR_WINDOW_SECONDS)
+
+
+def get_current_users_count() -> int:
+    now = time.time()
+    cutoff = now - ACTIVE_VISITOR_WINDOW_SECONDS
+    visitors = cache.get(ACTIVE_VISITORS_CACHE_KEY)
+    if not isinstance(visitors, dict):
+        return 0
+    return sum(1 for ts in visitors.values() if ts >= cutoff)
+
+
+def format_active_content_size(total_bytes: int) -> str:
+    size = float(max(0, total_bytes or 0))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024.0 or unit == "TB":
+            if unit == "B":
+                return f"{int(size)} B"
+            if size >= 100:
+                return f"{size:.0f} {unit}"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+    return "0 B"
+
+
+def get_homepage_stats(config: HomepageConfig) -> dict:
+    """
+    Computes only the homepage stats that are enabled in HomepageConfig.
+    """
+    stats = {}
+    if not config.show_stats_box:
+        return stats
+
+    if config.show_stat_total_posts:
+        board_sum = Board.objects.aggregate(total=Sum("last_post_number"))["total"] or 0
+        post_count = Post.objects.count()
+        total_val = max(board_sum, post_count)
+        stats["total_posts"] = total_val
+        stats["total_posts_display"] = f"{total_val:,}"
+
+    if config.show_stat_current_users:
+        users_val = get_current_users_count()
+        stats["current_users"] = users_val
+        stats["current_users_display"] = f"{users_val:,}"
+
+    if config.show_stat_active_content:
+        total_bytes = Post.objects.aggregate(total=Sum("file_size"))["total"] or 0
+        stats["active_content"] = format_active_content_size(total_bytes)
+
+    return stats
+
+
+def sanitize_homepage_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    lower = raw.lower()
+    if raw.startswith("/") and not raw.startswith("//"):
+        return raw
+    if lower.startswith("https://") or lower.startswith("http://") or lower.startswith("mailto:"):
+        return raw
+    return ""
+
+
+_HP_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
+_HP_BARE_URL_RE = re.compile(r"(?<!href=&quot;)(https?://[^\s<>&]+)")
+_HP_BOLD_RE = re.compile(r"\*\*([^\s*](?:.*?[^\s*])?)\*\*")
+_HP_ITALIC_RE = re.compile(r"(?<!\*)\*([^\s*](?:.*?[^\s*])?)\*(?!\*)")
+
+
+def render_homepage_text(raw: str):
+    """
+    Safely renders admin-authored homepage copy (Intro box / Custom boxes).
+    Escapes HTML first, then converts paragraphs, line breaks, safe markdown
+    links, bare https?:// URLs, **bold**, and *italic*.
+    """
+    if not raw:
+        return mark_safe("")
+
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return mark_safe("")
+
+    paragraphs = re.split(r"\n{2,}", normalized)
+    rendered_paragraphs = []
+
+    for para in paragraphs:
+        escaped = escape(para.strip())
+        placeholders: list[str] = []
+
+        def _store(html: str) -> str:
+            idx = len(placeholders)
+            placeholders.append(html)
+            return f"\x00HPLINK{idx}\x00"
+
+        def _replace_md_link(match):
+            label = match.group(1)
+            raw_url = match.group(2).replace("&amp;", "&")
+            safe_url = sanitize_homepage_url(raw_url)
+            if not safe_url:
+                return label
+            rel_attrs = ' target="_blank" rel="noopener noreferrer"' if safe_url.startswith(("http://", "https://")) else ""
+            return _store(f'<a href="{escape(safe_url)}"{rel_attrs}>{label}</a>')
+
+        escaped = _HP_MD_LINK_RE.sub(_replace_md_link, escaped)
+
+        def _replace_bare_url(match):
+            url = match.group(1)
+            trailing = ""
+            while url and url[-1] in ".,;:!?)":
+                trailing = url[-1] + trailing
+                url = url[:-1]
+            safe_url = sanitize_homepage_url(url.replace("&amp;", "&"))
+            if not safe_url:
+                return match.group(0)
+            return _store(
+                f'<a href="{escape(safe_url)}" target="_blank" rel="noopener noreferrer">{escape(safe_url)}</a>'
+            ) + trailing
+
+        escaped = _HP_BARE_URL_RE.sub(_replace_bare_url, escaped)
+        escaped = _HP_BOLD_RE.sub(r"<strong>\1</strong>", escaped)
+        escaped = _HP_ITALIC_RE.sub(r"<em>\1</em>", escaped)
+        escaped = escaped.replace("\n", "<br>")
+
+        for idx, html in enumerate(placeholders):
+            escaped = escaped.replace(f"\x00HPLINK{idx}\x00", html)
+
+        rendered_paragraphs.append(f"<p>{escaped}</p>")
+
+    return mark_safe("".join(rendered_paragraphs))

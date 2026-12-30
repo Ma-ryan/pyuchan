@@ -1,0 +1,104 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en" class="frames-html">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ hp_config.site_title }}</title>
+    <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <script>
+        (function() {
+            var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
+            var style = m ? decodeURIComponent(m[1]) : 'burichan';
+            var link = document.getElementById('board-style');
+            if (link) {
+                var baseUrl = "{% static 'board/css/' %}";
+                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                link.href = baseUrl + cssFile + '?v=29';
+            }
+        })();
+    </script>
+</head>
+<body class="frames-body">
+    <div class="frames-shell">
+        <iframe name="menu" id="frames-menu" class="frames-menu-frame" src="{% url 'board:frames_nav' %}" title="Board Navigation"></iframe>
+        <div class="frames-divider" id="frames-divider" title="Drag to resize sidebar"></div>
+        <iframe name="main" id="frames-main" class="frames-main-frame" src="{{ main_url }}" title="{{ hp_config.site_title }}"></iframe>
+    </div>
+
+    <script>
+        (function() {
+            var styleBaseUrl = "{% static 'board/css/' %}";
+            var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
+
+            function applyStyle(styleName) {
+                if (styleName !== 'futaba' && styleName !== 'tomorrow') styleName = 'burichan';
+                var link = document.getElementById('board-style');
+                if (link) {
+                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                    link.href = styleBaseUrl + cssFile + '?v=29';
+                }
+            }
+
+            if (styleChannel) {
+                styleChannel.onmessage = function(ev) {
+                    if (ev && ev.data) applyStyle(ev.data);
+                };
+            }
+            window.addEventListener('storage', function(ev) {
+                if (ev.key === 'pyuchan_style_sync' && ev.newValue) {
+                    applyStyle(ev.newValue.split(':')[0]);
+                }
+            });
+
+            // Sync outer document title with active main frame
+            var mainFrame = document.getElementById('frames-main');
+            if (mainFrame) {
+                mainFrame.addEventListener('load', function() {
+                    try {
+                        if (mainFrame.contentDocument && mainFrame.contentDocument.title) {
+                            document.title = mainFrame.contentDocument.title;
+                        }
+                    } catch (e) {}
+                });
+            }
+
+            // Draggable sidebar width resize (persisted in localStorage)
+            var menuFrame = document.getElementById('frames-menu');
+            var divider = document.getElementById('frames-divider');
+            try {
+                var savedW = parseInt(localStorage.getItem('pyuchan_frames_width') || '', 10);
+                if (savedW >= 135 && savedW <= 360 && menuFrame) {
+                    menuFrame.style.width = savedW + 'px';
+                }
+            } catch (e) {}
+
+            if (divider && menuFrame && mainFrame) {
+                var dragging = false;
+                divider.addEventListener('mousedown', function(ev) {
+                    dragging = true;
+                    ev.preventDefault();
+                    menuFrame.style.pointerEvents = 'none';
+                    mainFrame.style.pointerEvents = 'none';
+                });
+                window.addEventListener('mousemove', function(ev) {
+                    if (!dragging) return;
+                    var w = Math.max(135, Math.min(360, ev.clientX));
+                    menuFrame.style.width = w + 'px';
+                });
+                window.addEventListener('mouseup', function() {
+                    if (!dragging) return;
+                    dragging = false;
+                    menuFrame.style.pointerEvents = '';
+                    mainFrame.style.pointerEvents = '';
+                    try {
+                        localStorage.setItem('pyuchan_frames_width', String(menuFrame.offsetWidth));
+                    } catch (e) {}
+                });
+            }
+        })();
+    </script>
+</body>
+</html>

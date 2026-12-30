@@ -119,10 +119,53 @@ class Report(models.Model):
         return f"Report on No. {self.post.post_num} (/{self.board.uri}/): {self.reason}"
 
 
+class BoardCategory(models.Model):
+    name = models.CharField(
+        max_length=64,
+        unique=True,
+        help_text="Custom segment heading shown in the homepage Boards table and frames sidebar (e.g. 'Japanese Culture', 'Interests', 'Video Games').",
+    )
+    column = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Column number in the Boards table (1–5 typical). Categories sharing a column stack vertically in Order.",
+    )
+    order = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Vertical display order for categories within the same column (lowest first).",
+    )
+    is_nsfw = models.BooleanField(
+        default=False,
+        help_text="Mark category as NSFW (displays red NSFW badge and hides when Worksafe Only is active).",
+    )
+
+    class Meta:
+        ordering = ['column', 'order', 'name']
+        verbose_name_plural = "Board categories"
+
+    def __str__(self):
+        return f"{self.name} (NSFW)" if self.is_nsfw else self.name
+
+
 class Board(models.Model):
     uri = models.SlugField(max_length=8, unique=True)
     title = models.CharField(max_length=64)
     subtitle = models.CharField(max_length=128, blank=True)
+    category = models.ForeignKey(
+        BoardCategory,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='boards',
+        help_text="Optional homepage & frames sidebar category.",
+    )
+    display_order = models.PositiveSmallIntegerField(
+        default=0,
+        help_text="Sort order of this board within its category on the homepage and frames sidebar (lowest first).",
+    )
+    is_nsfw = models.BooleanField(
+        default=False,
+        help_text="Mark board as Not Safe For Work (hidden when Worksafe Only filter is active).",
+    )
     last_post_number = models.PositiveIntegerField(default=0)
     bump_limit = models.PositiveSmallIntegerField(default=300)
     max_pages = models.PositiveSmallIntegerField(default=10)
@@ -132,6 +175,10 @@ class Board(models.Model):
         related_name='moderated_boards',
         help_text="Assign staff users to scope their moderation permissions to specific boards. Staff with no assigned boards retain global moderation access.",
     )
+
+    @property
+    def effective_is_nsfw(self):
+        return self.is_nsfw or bool(self.category and self.category.is_nsfw)
 
     def __str__(self):
         return f"/{self.uri}/ - {self.title}"
@@ -345,3 +392,151 @@ class BanAppeal(models.Model):
 
     def __str__(self):
         return f"Appeal #{self.id} for Ban #{self.ban_id} [{self.status}]"
+
+
+class HomepageConfig(models.Model):
+    MODE_CHOICES = [
+        ('builtin', 'Built-in Homepage (classic style)'),
+        ('custom_index', 'Disabled — Serve custom index.html at project root'),
+        ('redirect_first_board', 'Disabled — Redirect to first board'),
+    ]
+
+    homepage_mode = models.CharField(
+        max_length=24,
+        choices=MODE_CHOICES,
+        default='builtin',
+        help_text=(
+            "Choose the built-in homepage, disable it to serve a custom index.html "
+            "placed at the project root, or redirect directly to the first board."
+        ),
+    )
+    site_title = models.CharField(
+        max_length=64,
+        default='pyuchan',
+        help_text="Site title shown in browser tabs site-wide (homepage, boards, threads, catalog, etc.) and in the homepage header.",
+    )
+    site_logo = models.FileField(
+        upload_to='site/',
+        blank=True,
+        null=True,
+        help_text="Optional custom logo image displayed at the top of the homepage and frames sidebar.",
+    )
+    enable_frames = models.BooleanField(
+        default=True,
+        help_text="Enable the classic left-sidebar frames view at /frames/.",
+    )
+
+    # Built-in tables / boxes toggles and labels
+    show_intro_box = models.BooleanField(default=True, verbose_name="Include Intro / About box")
+    intro_title = models.CharField(max_length=120, default="What is pyuchan?")
+    intro_body = models.TextField(
+        blank=True,
+        default=(
+            "pyuchan is a simple image-based bulletin board where anyone can post comments and share images. "
+            "Users do not need to register an account before participating in the community. "
+            "Feel free to click on a board below that interests you and jump right in!\n\n"
+            "Check the [Public Ban List](/bans/) or switch to [Frames Mode](/frames/) for a classic sidebar directory."
+        ),
+        help_text="Supports paragraphs (blank lines), **bold**, *italic*, and [Label](/path/ or https://...) links.",
+    )
+    intro_dismissible = models.BooleanField(
+        default=True,
+        help_text="Allow visitors to dismiss the intro box with the close (×) button.",
+    )
+
+    show_boards_box = models.BooleanField(default=True, verbose_name="Include Boards table")
+    boards_box_title = models.CharField(max_length=120, default="Boards")
+
+    show_popular_threads_box = models.BooleanField(default=True, verbose_name="Include Popular Threads table")
+    popular_threads_title = models.CharField(max_length=120, default="Popular Threads")
+    popular_threads_count = models.PositiveSmallIntegerField(
+        default=8,
+        help_text="Maximum number of popular threads shown on the homepage (1–32; default 8 = 2 rows of 4).",
+    )
+
+    show_stats_box = models.BooleanField(default=True, verbose_name="Include Stats table")
+    stats_box_title = models.CharField(max_length=120, default="Stats")
+    show_stat_total_posts = models.BooleanField(default=True, verbose_name="Show Total Posts")
+    show_stat_current_users = models.BooleanField(default=True, verbose_name="Show Current Users")
+    show_stat_active_content = models.BooleanField(default=True, verbose_name="Show Active Content")
+
+    footer_copyright = models.CharField(
+        max_length=255,
+        blank=True,
+        default="All posts and media belong to their respective authors.",
+    )
+
+    class Meta:
+        verbose_name = "Homepage Configuration"
+        verbose_name_plural = "Homepage Configuration"
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        super().save(*args, **kwargs)
+        from django.core.cache import cache
+        cache.delete('site_title_v1')
+
+    @classmethod
+    def get_solo(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def has_any_visible_stat(self):
+        return self.show_stats_box and (
+            self.show_stat_total_posts or self.show_stat_current_users or self.show_stat_active_content
+        )
+
+    def __str__(self):
+        return f"Homepage Configuration ({self.get_homepage_mode_display()})"
+
+
+class HomepageBox(models.Model):
+    PLACEMENT_CHOICES = [
+        ('top', 'Above Boards'),
+        ('middle', 'Between Boards and Popular Threads'),
+        ('bottom', 'Above Stats'),
+        ('after_stats', 'Below Stats'),
+    ]
+    HEADER_STYLE_CHOICES = [
+        ('standard', 'Standard (tinted header)'),
+        ('highlight', 'Highlight (dark accent header)'),
+    ]
+
+    config = models.ForeignKey(HomepageConfig, on_delete=models.CASCADE, related_name='custom_boxes')
+    title = models.CharField(max_length=120)
+    content = models.TextField(
+        help_text="Supports paragraphs (blank lines), **bold**, *italic*, and [Label](/path/ or https://...) links."
+    )
+    placement = models.CharField(max_length=24, choices=PLACEMENT_CHOICES, default='middle')
+    header_style = models.CharField(max_length=16, choices=HEADER_STYLE_CHOICES, default='standard')
+    is_dismissible = models.BooleanField(default=False)
+    is_enabled = models.BooleanField(default=True)
+    order = models.PositiveSmallIntegerField(default=0)
+
+    class Meta:
+        ordering = ['order', 'id']
+        verbose_name = "Custom homepage table / box"
+        verbose_name_plural = "Custom homepage tables / boxes"
+
+    def __str__(self):
+        status = "Enabled" if self.is_enabled else "Disabled"
+        return f"{self.title} ({self.get_placement_display()} - {status})"
+
+
+class HomepageLink(models.Model):
+    config = models.ForeignKey(HomepageConfig, on_delete=models.CASCADE, related_name='footer_links')
+    label = models.CharField(max_length=64)
+    url = models.CharField(
+        max_length=255,
+        help_text="Relative path (e.g. /bans/ or /frames/) or full https:// URL.",
+    )
+    order = models.PositiveSmallIntegerField(default=0)
+    is_enabled = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['order', 'id']
+        verbose_name = "Footer navigation tab"
+        verbose_name_plural = "Footer navigation tabs"
+
+    def __str__(self):
+        return f"{self.label} -> {self.url}"

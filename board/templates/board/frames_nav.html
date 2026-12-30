@@ -1,0 +1,200 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>{{ hp_config.site_title }} - Navigation</title>
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <script>
+        (function() {
+            var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
+            var style = m ? decodeURIComponent(m[1]) : 'burichan';
+            var link = document.getElementById('board-style');
+            if (link) {
+                var baseUrl = "{% static 'board/css/' %}";
+                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                link.href = baseUrl + cssFile + '?v=29';
+            }
+        })();
+    </script>
+</head>
+<body class="hp-nav-body">
+    <div class="hp-nav-logo">
+        <a href="/?framed=1" target="main" title="{{ hp_config.site_title }}">
+            {% if hp_config.site_logo %}
+                <img src="{{ hp_config.site_logo.url }}" alt="{{ hp_config.site_title }}">
+            {% else %}
+                <svg viewBox="0 0 64 64" aria-label="{{ hp_config.site_title }}">
+                    <g fill="#4ca64c" stroke="#1f6f1f" stroke-width="2">
+                        <path d="M32 30 C22 10, 4 14, 14 28 C4 26, 8 44, 30 34 Z"/>
+                        <path d="M32 30 C42 10, 60 14, 50 28 C60 26, 56 44, 34 34 Z"/>
+                        <path d="M32 34 C12 42, 16 60, 28 50 C26 60, 42 56, 34 34 Z"/>
+                        <path d="M32 30 C20 6, 44 6, 32 30 Z"/>
+                    </g>
+                    <circle cx="32" cy="32" r="4" fill="#2d862d"/>
+                </svg>
+            {% endif %}
+        </a>
+    </div>
+
+    <div class="hp-nav-controls">
+        <div>[<a href="javascript:void(0);" id="nav-remove-frames" onclick="removeFrames(); return false;">Remove Frames</a>]</div>
+        <div>[<a href="javascript:void(0);" id="nav-toggle-dirs" onclick="toggleDirectories(); return false;">Show Directories</a>]</div>
+        {% if has_nsfw_boards %}
+        <div>[<a href="javascript:void(0);" id="nav-toggle-ws" onclick="toggleWorksafe(); return false;">Show Worksafe Only</a>]</div>
+        {% endif %}
+    </div>
+
+    {% for sec in nav_sections %}
+    <div class="hp-nav-section" data-section-id="{{ sec.id }}" data-nsfw="{% if sec.is_nsfw %}1{% else %}0{% endif %}">
+        <div class="hp-nav-cat-bar" onclick="toggleNavSection('{{ sec.id }}');">
+            <span>{{ sec.name }}{% if sec.is_nsfw %} <span class="hp-nsfw-tag">(NSFW)</span>{% endif %}</span>
+            <span class="hp-nav-cat-toggle" id="toggle-{{ sec.id }}">&minus;</span>
+        </div>
+        <ul class="hp-nav-list" id="list-{{ sec.id }}">
+            {% for b in sec.boards %}
+            <li data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
+                <a href="{% url 'board:index' b.uri %}"
+                   data-index-url="{% url 'board:index' b.uri %}"
+                   data-catalog-url="{% url 'board:catalog' b.uri %}"
+                   class="hp-nav-board-link"
+                   target="main"
+                   title="/{{ b.uri }}/ - {{ b.title }}"><span class="hp-nav-dir-prefix">/{{ b.uri }}/ - </span>{{ b.title }}</a>
+            </li>
+            {% endfor %}
+        </ul>
+    </div>
+    {% empty %}
+    <p class="hp-empty-note">No boards yet.</p>
+    {% endfor %}
+
+    <script>
+        (function() {
+            var styleBaseUrl = "{% static 'board/css/' %}";
+            var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
+            var prefChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_hp_prefs') : null;
+
+            function readCookie(name) {
+                var m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]+)'));
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+
+            function writeCookie(name, value) {
+                document.cookie = name + '=' + encodeURIComponent(value) + '; path=/; max-age=31536000; SameSite=Lax';
+            }
+
+            function applyStyle(styleName) {
+                if (styleName !== 'futaba' && styleName !== 'tomorrow') styleName = 'burichan';
+                var link = document.getElementById('board-style');
+                if (link) {
+                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                    link.href = styleBaseUrl + cssFile + '?v=29';
+                }
+            }
+
+            if (styleChannel) {
+                styleChannel.onmessage = function(ev) {
+                    if (ev && ev.data) applyStyle(ev.data);
+                };
+            }
+            window.addEventListener('storage', function(ev) {
+                if (ev.key === 'pyuchan_style_sync' && ev.newValue) {
+                    applyStyle(ev.newValue.split(':')[0]);
+                }
+            });
+
+            window.removeFrames = function() {
+                writeCookie('pyuchan_frames', '0');
+                var dest = '/';
+                try {
+                    if (window.top && window.top.frames && window.top.frames.main) {
+                        var loc = window.top.frames.main.location;
+                        if (loc && loc.pathname) {
+                            var search = loc.search ? loc.search.replace(/([?&])framed=1(&|$)/, function(_, p1, p2) {
+                                return p2 ? p1 : '';
+                            }).replace(/\?$/, '') : '';
+                            dest = loc.pathname + search + (loc.hash || '');
+                        }
+                    }
+                } catch (e) {}
+                window.top.location.href = dest;
+            };
+
+            function applyPrefs() {
+                var showDirs = false;
+                try { showDirs = localStorage.getItem('pyuchan_nav_dirs') === '1'; } catch (e) {}
+                document.body.classList.toggle('hp-show-dirs', showDirs);
+                var dirBtn = document.getElementById('nav-toggle-dirs');
+                if (dirBtn) dirBtn.textContent = showDirs ? 'Hide Directories' : 'Show Directories';
+
+                var wsOnly = readCookie('pyuchan_hp_ws') === '1';
+                var wsBtn = document.getElementById('nav-toggle-ws');
+                if (wsBtn) wsBtn.textContent = wsOnly ? 'Show All Boards' : 'Show Worksafe Only';
+
+                var useCatalog = readCookie('pyuchan_hp_catalog') === '1';
+                document.querySelectorAll('.hp-nav-board-link').forEach(function(a) {
+                    a.href = useCatalog ? a.getAttribute('data-catalog-url') : a.getAttribute('data-index-url');
+                });
+
+                document.querySelectorAll('.hp-nav-section').forEach(function(sec) {
+                    var secNsfw = sec.getAttribute('data-nsfw') === '1';
+                    var visible = 0;
+                    sec.querySelectorAll('li').forEach(function(li) {
+                        var hide = wsOnly && li.getAttribute('data-nsfw') === '1';
+                        li.classList.toggle('hp-nsfw-hidden', hide);
+                        if (!hide) visible++;
+                    });
+                    sec.classList.toggle('hp-nsfw-hidden', wsOnly && (secNsfw || visible === 0));
+                });
+            }
+
+            window.toggleDirectories = function() {
+                var current = false;
+                try { current = localStorage.getItem('pyuchan_nav_dirs') === '1'; } catch (e) {}
+                try { localStorage.setItem('pyuchan_nav_dirs', current ? '0' : '1'); } catch (e) {}
+                applyPrefs();
+            };
+
+            window.toggleWorksafe = function() {
+                var next = readCookie('pyuchan_hp_ws') === '1' ? '0' : '1';
+                writeCookie('pyuchan_hp_ws', next);
+                applyPrefs();
+                if (prefChannel) {
+                    try { prefChannel.postMessage({ type: 'prefs' }); } catch (e) {}
+                }
+            };
+
+            window.toggleNavSection = function(secId) {
+                var list = document.getElementById('list-' + secId);
+                var icon = document.getElementById('toggle-' + secId);
+                if (!list) return;
+                var collapsed = list.classList.toggle('collapsed');
+                if (icon) icon.innerHTML = collapsed ? '+' : '&minus;';
+                try { localStorage.setItem('pyuchan_nav_col_' + secId, collapsed ? '1' : '0'); } catch (e) {}
+            };
+
+            if (prefChannel) {
+                prefChannel.onmessage = function() {
+                    applyPrefs();
+                };
+            }
+
+            document.addEventListener('DOMContentLoaded', function() {
+                document.querySelectorAll('.hp-nav-section').forEach(function(sec) {
+                    var secId = sec.getAttribute('data-section-id');
+                    try {
+                        if (localStorage.getItem('pyuchan_nav_col_' + secId) === '1') {
+                            var list = document.getElementById('list-' + secId);
+                            var icon = document.getElementById('toggle-' + secId);
+                            if (list) list.classList.add('collapsed');
+                            if (icon) icon.textContent = '+';
+                        }
+                    } catch (e) {}
+                });
+                applyPrefs();
+            });
+        })();
+    </script>
+</body>
+</html>

@@ -4,10 +4,12 @@ from . import api, views
 app_name = 'board'
 
 urlpatterns = [
-    # Root route: redirects '/' to the first available board
+    # Root route & Frames layout
     path('', views.root_index, name='root'),
+    path('frames/', views.frames_view, name='frames'),
+    path('frames/nav/', views.frames_nav, name='frames_nav'),
 
-    # Read-only 4chan-compatible JSON API
+    # Read-only JSON API
     path('boards.json', api.api_boards, name='api_boards'),
     path('<slug:uri>/catalog.json', api.api_catalog, name='api_catalog'),
     path('<slug:uri>/threads.json', api.api_threads, name='api_threads'),

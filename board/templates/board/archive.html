@@ -1,6 +1,8 @@
 {% extends 'board/base.html' %}
 {% load static board_tags %}
 
+{% block title %}/{{ board.uri }}/ - Archive - {{ site_title }}{% endblock %}
+
 {% block content %}
 <div class="board-header">
     <div class="board-title">/{{ board.uri }}/ - Archive</div>

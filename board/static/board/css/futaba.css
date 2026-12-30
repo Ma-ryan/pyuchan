@@ -18,6 +18,29 @@
     --form-border: #800000;
     --file-info-color: #707070;
     --hr-color: #d9bfb7;
+
+    /* Homepage & Frames variables (Yotsuba / Futaba) */
+    --hp-bg-top: #fed6af;
+    --hp-bg-bottom: #ffffee;
+    --hp-box-bg: #ffffff;
+    --hp-box-border: #800000;
+    --hp-bar-bg: #fca;
+    --hp-bar-text: #800000;
+    --hp-highlight-bg: #800000;
+    --hp-highlight-text: #ffffff;
+    --hp-link: #800000;
+    --hp-link-hover: #dd0000;
+    --hp-heading: #800000;
+    --hp-nsfw: #ff0000;
+    --hp-tab-bg: #f0e0d6;
+    --hp-tab-hover: #ffffee;
+    --hp-tab-border: #800000;
+    --hp-menu-bg: #ffffff;
+    --hp-menu-hover: #fed6af;
+    --hp-nav-bg: #ffffee;
+    --hp-nav-border: #d9bfb7;
+    --hp-nav-header-bg: #fca;
+    --hp-muted: #800000;
 }
 
 body {
@@ -344,7 +367,7 @@ hr {
     text-decoration: line-through;
 }
 
-/* Post Body Content (4chan-style margins and indentation) */
+/* Post Body Content (classic imageboard margins and indentation) */
 .post-content {
     font-size: 10pt;
     line-height: 1.35;
@@ -792,7 +815,7 @@ details.inline-media[open] summary img {
     left: -9999px !important;
 }
 
-/* --- Classic 4chan Text Spoiler --- */
+/* --- Classic Imageboard Text Spoiler --- */
 .spoiler {
     background: #000000;
     color: #000000;
@@ -804,7 +827,7 @@ details.inline-media[open] summary img {
     color: #ffffff;
 }
 
-/* --- Authentic 4chan Capcodes --- */
+/* --- Classic Imageboard Capcodes --- */
 .capcode-admin {
     color: #ff0000 !important;
     font-weight: bold;

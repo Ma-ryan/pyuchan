@@ -35,13 +35,17 @@ JPEG_QUALITY = 95
 WEBP_QUALITY = 90
 THUMB_WEBP_QUALITY = 80
 
-# Board defaults
+# Site & Board defaults
+SITE_TITLE = "pyuchan"
 THREADS_PER_PAGE = 15
 ARCHIVE_THREADS_PER_PAGE = 50
 SEARCH_RESULTS_PER_PAGE = 25
 MAX_BODY_LENGTH = 8000
 ALLOW_EMPTY_COMMENT_WITH_FILE = True
 DEFAULT_ANONYMOUS_NAME = "Anonymous"
+# Optional override path for a custom static index.html when HomepageConfig.homepage_mode
+# is set to 'custom_index'. Empty defaults to <project_root>/index.html.
+CUSTOM_HOMEPAGE_PATH = ""
 
 # Moderation
 DEFAULT_BAN_DURATION_DAYS = 3

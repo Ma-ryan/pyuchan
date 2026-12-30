@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Yotsuba B (Classic 4chan / Burichan Style)
+   Yotsuba B (Classic Burichan Imageboard Style)
    ========================================================================== */
 
 :root {
@@ -18,6 +18,29 @@
     --form-border: #808080;
     --file-info-color: #707070;
     --hr-color: #b7c5d9;
+
+    /* Homepage & Frames variables (Yotsuba B / Burichan) */
+    --hp-bg-top: #d1d5ee;
+    --hp-bg-bottom: #eef2ff;
+    --hp-box-bg: #ffffff;
+    --hp-box-border: #34345c;
+    --hp-bar-bg: #d6daf0;
+    --hp-bar-text: #0f0c5d;
+    --hp-highlight-bg: #34345c;
+    --hp-highlight-text: #ffffff;
+    --hp-link: #34345c;
+    --hp-link-hover: #dd0000;
+    --hp-heading: #0f0c5d;
+    --hp-nsfw: #af0a0f;
+    --hp-tab-bg: #d6daf0;
+    --hp-tab-hover: #eef2ff;
+    --hp-tab-border: #98a8c7;
+    --hp-menu-bg: #ffffff;
+    --hp-menu-hover: #eef2ff;
+    --hp-nav-bg: #eef2ff;
+    --hp-nav-border: #b7c5d9;
+    --hp-nav-header-bg: #d6daf0;
+    --hp-muted: #555577;
 }
 
 body {
@@ -344,7 +367,7 @@ hr {
     text-decoration: line-through;
 }
 
-/* Post Body Content (4chan-style margins and indentation) */
+/* Post Body Content (classic imageboard margins and indentation) */
 .post-content {
     font-size: 10pt;
     line-height: 1.35;
@@ -792,7 +815,7 @@ details.inline-media[open] summary img {
     left: -9999px !important;
 }
 
-/* --- Classic 4chan Text Spoiler --- */
+/* --- Classic Imageboard Text Spoiler --- */
 .spoiler {
     background: #000000;
     color: #000000;
@@ -804,7 +827,7 @@ details.inline-media[open] summary img {
     color: #ffffff;
 }
 
-/* --- Authentic 4chan Capcodes --- */
+/* --- Classic Imageboard Capcodes --- */
 .capcode-admin {
     color: #ff0000 !important;
     font-weight: bold;

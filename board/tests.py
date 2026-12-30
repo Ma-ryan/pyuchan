@@ -18,12 +18,34 @@ from django.urls import reverse
 from django.utils import timezone
 from PIL import Image
 
-from board.admin import BanAdmin, BanAppealAdmin, PostAdmin, ReportAdmin, ThreadAdmin, move_thread_admin_action
+from board.admin import (
+    BanAdmin,
+    BanAppealAdmin,
+    BoardCategoryAdmin,
+    HomepageConfigAdmin,
+    PostAdmin,
+    ReportAdmin,
+    ThreadAdmin,
+    move_thread_admin_action,
+)
 from board.captcha import generate_captcha_challenge
 from board.dnsbl import TOR_CACHE_KEY, is_tor_exit_node
 from board.forms import PostForm
 from board.jxl import parse_jxl_dimensions, validate_jxl_before_decode
-from board.models import AuditLog, Ban, BanAppeal, Board, Post, Report, Thread, WordFilter
+from board.models import (
+    AuditLog,
+    Ban,
+    BanAppeal,
+    Board,
+    BoardCategory,
+    HomepageBox,
+    HomepageConfig,
+    HomepageLink,
+    Post,
+    Report,
+    Thread,
+    WordFilter,
+)
 from board.parser import parse_post_content
 from board.services import (
     BannedException,
@@ -1299,3 +1321,253 @@ class PyuchanSecurityAndBugTests(TestCase):
         r_arch = self.client.get(reverse("board:api_archive", args=[self.board_a.uri]))
         self.assertEqual(r_arch.status_code, 200)
         self.assertEqual(r_arch.json()[0]["thread_id"], thread.id)
+
+    # --- 16. Classic Homepage, Frames, Admin Table/Stat Toggles & Custom index.html ---
+
+    def test_homepage_layout_categories_custom_boxes_stats_and_style_selector(self):
+        cat_ws = BoardCategory.objects.create(name="Interests", column=1, order=1, is_nsfw=False)
+        cat_nsfw = BoardCategory.objects.create(name="Misc.", column=2, order=1, is_nsfw=True)
+        self.board_a.category = cat_ws
+        self.board_a.save(update_fields=["category"])
+        self.board_b.category = cat_nsfw
+        self.board_b.is_nsfw = True
+        self.board_b.save(update_fields=["category", "is_nsfw"])
+
+        _, op_a, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.160")
+        op_a.subject = "Worksafe Popular Topic"
+        op_a.save(update_fields=["subject"])
+
+        _, op_b, _ = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.161")
+        op_b.subject = "NSFW Popular Topic"
+        op_b.save(update_fields=["subject"])
+
+        cfg = HomepageConfig.get_solo()
+        HomepageBox.objects.create(
+            config=cfg,
+            title="Site News",
+            content="Check [Bans](/bans/) and <script>alert(1)</script> [Bad](javascript:void)",
+            placement="middle",
+            is_enabled=True,
+        )
+        HomepageBox.objects.create(
+            config=cfg,
+            title="Hidden Draft Box",
+            content="Should never be rendered",
+            placement="top",
+            is_enabled=False,
+        )
+        HomepageLink.objects.create(config=cfg, label="Ban Log", url="/bans/", order=1, is_enabled=True)
+        HomepageLink.objects.create(config=cfg, label="Evil JS", url="javascript:alert(1)", order=2, is_enabled=True)
+
+        resp = self.client.get(reverse("board:root"), REMOTE_ADDR="198.51.100.162")
+        self.assertEqual(resp.status_code, 200)
+        # Default Yotsuba B / Burichan stylesheet + bottom corner style selector + AGPL repo link
+        self.assertContains(resp, "burichan.css")
+        self.assertContains(resp, 'class="hp-style-corner"')
+        self.assertContains(resp, '- <a href="https://github.com/Ma-ryan/pyuchan" target="_blank" rel="noopener noreferrer">pyuchan</a> -')
+        self.assertContains(resp, '<option value="burichan">Yotsuba B</option>')
+        self.assertContains(resp, '<option value="futaba">Yotsuba</option>')
+        self.assertContains(resp, '<option value="tomorrow">Tomorrow (Dark)</option>')
+
+        board_resp = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertContains(board_resp, '- <a href="https://github.com/Ma-ryan/pyuchan" target="_blank" rel="noopener noreferrer">pyuchan</a> -')
+
+        # Changing HomepageConfig.site_title updates browser tab <title> site-wide
+        cfg.site_title = "NekoBoard"
+        cfg.save()
+        self.assertContains(self.client.get(reverse("board:root")), "<title>NekoBoard</title>")
+        self.assertContains(
+            self.client.get(reverse("board:index", args=[self.board_a.uri])),
+            f"<title>/{self.board_a.uri}/ - {self.board_a.title} - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:thread", args=[self.board_a.uri, op_a.thread_id])),
+            f"<title>/{self.board_a.uri}/ - Worksafe Popular Topic - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:catalog", args=[self.board_a.uri])),
+            f"<title>/{self.board_a.uri}/ - Catalog - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:archive", args=[self.board_a.uri])),
+            f"<title>/{self.board_a.uri}/ - Archive - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:search", args=[self.board_a.uri])),
+            f"<title>/{self.board_a.uri}/ - Search - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:public_bans")),
+            "<title>Public Ban List - NekoBoard</title>",
+        )
+        self.assertContains(
+            self.client.get(reverse("board:frames")),
+            "<title>NekoBoard</title>",
+        )
+        cfg.site_title = "pyuchan"
+        cfg.save()
+
+        # Built-in tables & categories
+        self.assertContains(resp, "What is pyuchan?")
+        self.assertContains(resp, "Interests")
+        self.assertContains(resp, "Misc.")
+        self.assertContains(resp, "(NSFW)")
+        self.assertContains(resp, "Worksafe Popular Topic")
+        self.assertContains(resp, "NSFW Popular Topic")
+        self.assertContains(resp, "Total Posts:")
+        self.assertContains(resp, "Current Users:")
+        self.assertContains(resp, "Active Content:")
+
+        # Custom boxes & safe URL/HTML escaping
+        self.assertContains(resp, "Site News")
+        self.assertContains(resp, '<a href="/bans/">Bans</a>')
+        self.assertNotContains(resp, "<script>alert(1)</script>")
+        self.assertNotContains(resp, "javascript:")
+        self.assertNotContains(resp, "Hidden Draft Box")
+        self.assertContains(resp, "Ban Log")
+        self.assertNotContains(resp, "Evil JS")
+
+        # Popular threads Worksafe filter excludes NSFW board
+        resp_ws = self.client.get(f"{reverse('board:root')}?pop_filter=ws")
+        self.assertEqual(resp_ws.status_code, 200)
+        self.assertContains(resp_ws, "Worksafe Popular Topic")
+        self.assertNotContains(resp_ws, "NSFW Popular Topic")
+
+        # Omitting individual stats and disabling built-in tables works cleanly
+        cfg.show_intro_box = False
+        cfg.show_popular_threads_box = False
+        cfg.show_stat_current_users = False
+        cfg.show_stat_active_content = False
+        cfg.save()
+
+        resp_min = self.client.get(reverse("board:root"))
+        self.assertEqual(resp_min.status_code, 200)
+        self.assertNotContains(resp_min, "hp-intro-box")
+        self.assertNotContains(resp_min, "hp-popular-box")
+        self.assertContains(resp_min, "Total Posts:")
+        self.assertNotContains(resp_min, "Current Users:")
+        self.assertNotContains(resp_min, "Active Content:")
+
+        # Omitting all stats hides the entire Stats box
+        cfg.show_stat_total_posts = False
+        cfg.save()
+        resp_nostats = self.client.get(reverse("board:root"))
+        self.assertNotContains(resp_nostats, "hp-stats-box")
+
+    def test_homepage_disabled_custom_index_and_redirect_modes(self):
+        cfg = HomepageConfig.get_solo()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            custom_html_path = os.path.join(tmpdir, "index.html")
+            with open(custom_html_path, "w", encoding="utf-8") as fh:
+                fh.write("<!doctype html><html><body><h1>My Custom Root Index</h1></body></html>")
+
+            cfg.homepage_mode = "custom_index"
+            cfg.save()
+
+            with override_settings(CUSTOM_HOMEPAGE_PATH=custom_html_path):
+                r_custom = self.client.get(reverse("board:root"))
+                self.assertEqual(r_custom.status_code, 200)
+                self.assertContains(r_custom, "My Custom Root Index")
+
+            # Missing custom index.html falls back cleanly without 500
+            with override_settings(CUSTOM_HOMEPAGE_PATH=os.path.join(tmpdir, "missing.html")):
+                r_missing = self.client.get(reverse("board:root"))
+                self.assertEqual(r_missing.status_code, 302)
+                self.assertEqual(r_missing["Location"], reverse("board:index", args=[self.board_a.uri]))
+
+        cfg.homepage_mode = "redirect_first_board"
+        cfg.save()
+        r_redir = self.client.get(reverse("board:root"))
+        self.assertEqual(r_redir.status_code, 302)
+        self.assertEqual(r_redir["Location"], reverse("board:index", args=[self.board_a.uri]))
+
+    def test_frames_mode_headers_and_admin_scoping(self):
+        r_frames = self.client.get(reverse("board:frames"))
+        self.assertEqual(r_frames.status_code, 200)
+        self.assertContains(r_frames, reverse("board:frames_nav"))
+        self.assertContains(r_frames, 'src="/?framed=1"')
+        self.assertEqual(r_frames["X-Frame-Options"], "SAMEORIGIN")
+        self.assertIn("frame-ancestors 'self'", r_frames["Content-Security-Policy"])
+
+        # Unsafe ?main= targets (external, /admin/, /frames/) are rejected and fall back to /?framed=1
+        for bad_target in ("//evil.example/phish", "/admin/", "/frames/"):
+            r_bad = self.client.get(f"{reverse('board:frames')}?main={bad_target}")
+            self.assertEqual(r_bad.status_code, 200)
+            self.assertContains(r_bad, 'src="/?framed=1"')
+
+        # Valid internal board target is accepted
+        r_board_frame = self.client.get(f"{reverse('board:frames')}?main=/a/")
+        self.assertContains(r_board_frame, 'src="/a/"')
+
+        # Left sidebar renders controls and board links targeting main
+        r_nav = self.client.get(reverse("board:frames_nav"))
+        self.assertEqual(r_nav.status_code, 200)
+        self.assertContains(r_nav, "Remove Frames")
+        self.assertContains(r_nav, "Show Directories")
+        self.assertContains(r_nav, 'target="main"')
+        self.assertEqual(r_nav["X-Frame-Options"], "SAMEORIGIN")
+
+        # /admin/ remains strictly DENY / frame-ancestors 'none'
+        r_admin_login = self.client.get("/admin/login/")
+        self.assertEqual(r_admin_login["X-Frame-Options"], "DENY")
+        self.assertIn("frame-ancestors 'none'", r_admin_login["Content-Security-Policy"])
+
+        # Disabling frames redirects /frames/ to / and 404s /frames/nav/
+        cfg = HomepageConfig.get_solo()
+        cfg.enable_frames = False
+        cfg.save()
+        self.assertEqual(self.client.get(reverse("board:frames")).status_code, 302)
+        self.assertEqual(self.client.get(reverse("board:frames_nav")).status_code, 404)
+
+        # HomepageConfigAdmin singleton redirect for superuser, denied for board-scoped mod
+        site = AdminSite()
+        hca = HomepageConfigAdmin(HomepageConfig, site)
+        bca = BoardCategoryAdmin(BoardCategory, site)
+        scoped_mod = User.objects.create_user(username="hp_scoped_mod", password="pw", is_staff=True)
+        self.board_a.moderators.add(scoped_mod)
+
+        req_mod = self.rf.get("/admin/board/homepageconfig/")
+        req_mod.user = scoped_mod
+        self.assertFalse(hca.has_module_permission(req_mod))
+        self.assertFalse(bca.has_module_permission(req_mod))
+
+        req_super = self.rf.get("/admin/board/homepageconfig/")
+        req_super.user = self.superuser
+        self.assertTrue(hca.has_module_permission(req_super))
+        r_singleton = hca.changelist_view(req_super)
+        self.assertEqual(r_singleton.status_code, 302)
+        self.assertIn("/admin/board/homepageconfig/1/change/", r_singleton["Location"])
+
+        # Custom BoardCategory segmentation: stacking multiple categories in one column,
+        # custom display_order within a category, and assigning boards directly via admin form.
+        board_vg = Board.objects.create(uri="v", title="Video Games", display_order=2)
+        board_retro = Board.objects.create(uri="vr", title="Retro Games", display_order=1)
+        self.client.force_login(self.superuser)
+        r_add_cat1 = self.client.post(
+            reverse("admin:board_boardcategory_add"),
+            {
+                "name": "Japanese Culture",
+                "column": 1,
+                "order": 1,
+                "boards": [str(self.board_a.id)],
+            },
+        )
+        self.assertEqual(r_add_cat1.status_code, 302)
+        r_add_cat2 = self.client.post(
+            reverse("admin:board_boardcategory_add"),
+            {
+                "name": "Video Games",
+                "column": 1,
+                "order": 2,
+                "boards": [str(board_vg.id), str(board_retro.id)],
+            },
+        )
+        self.assertEqual(r_add_cat2.status_code, 302)
+
+        r_hp = self.client.get(reverse("board:root"))
+        self.assertEqual(r_hp.status_code, 200)
+        body = r_hp.content.decode()
+        # Stacked in Column 1: Japanese Culture appears before Video Games
+        self.assertLess(body.index("Japanese Culture"), body.index(">\n                            Video Games"))
+        # Within Video Games segment, display_order=1 (Retro Games) precedes display_order=2 (Video Games)
+        self.assertLess(body.index("Retro Games"), body.index('title="/v/ - Video Games"'))

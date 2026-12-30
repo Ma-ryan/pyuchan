@@ -1,6 +1,8 @@
 {% extends 'board/base.html' %}
 {% load static board_tags %}
 
+{% block title %}/{{ board.uri }}/ - {% if posts and posts.0.post.subject %}{{ posts.0.post.subject }}{% else %}{{ board.title }}{% endif %} - {{ site_title }}{% endblock %}
+
 {% block content %}
 <!-- Centred Header with Banner -->
 <div class="board-header">
@@ -280,7 +282,7 @@
     </div>
 
     {% if not thread.is_archived %}
-    <!-- 4chan Updater Bar -->
+    <!-- Thread Updater Bar -->
     <div class="updater-bar">
         [<a href="javascript:void(0);" id="update-thread-btn">Update</a>]
         <label><input type="checkbox" id="auto-update-cb" checked> Auto</label>

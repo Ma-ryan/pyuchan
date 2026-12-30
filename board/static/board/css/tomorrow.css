@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Tomorrow (Classic 4chan Dark Theme)
+   Tomorrow (Classic Imageboard Dark Theme)
    ========================================================================== */
 
 :root {
@@ -18,6 +18,29 @@
     --form-border: #373b41;
     --file-info-color: #969896;
     --hr-color: #373b41;
+
+    /* Homepage & Frames variables (Tomorrow Dark) */
+    --hp-bg-top: #26292e;
+    --hp-bg-bottom: #1d1f21;
+    --hp-box-bg: #222428;
+    --hp-box-border: #484d56;
+    --hp-bar-bg: #2d3036;
+    --hp-bar-text: #c5c8c6;
+    --hp-highlight-bg: #373b41;
+    --hp-highlight-text: #e6e8e6;
+    --hp-link: #81a2be;
+    --hp-link-hover: #cc6666;
+    --hp-heading: #b294bb;
+    --hp-nsfw: #cc6666;
+    --hp-tab-bg: #282a2e;
+    --hp-tab-hover: #32363d;
+    --hp-tab-border: #484d56;
+    --hp-menu-bg: #282a2e;
+    --hp-menu-hover: #373b41;
+    --hp-nav-bg: #1d1f21;
+    --hp-nav-border: #373b41;
+    --hp-nav-header-bg: #282a2e;
+    --hp-muted: #969896;
 }
 
 body {

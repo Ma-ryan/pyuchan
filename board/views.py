@@ -2,6 +2,8 @@ from datetime import timedelta
 from functools import wraps
 import ipaddress
 import os
+from pathlib import Path
+import re
 
 from django.conf import settings
 from django.contrib import messages
@@ -28,6 +30,7 @@ from .captcha import (
 from .conf import (
     ARCHIVE_THREADS_PER_PAGE,
     CLIENT_IP_HEADER,
+    CUSTOM_HOMEPAGE_PATH,
     DEFAULT_BAN_DURATION_DAYS,
     MAX_BAN_DURATION_DAYS,
     MAX_THREAD_UPDATES_BATCH,
@@ -40,7 +43,7 @@ from .conf import (
 )
 from .dnsbl import ProxyBlockedException
 from .forms import PostForm
-from .models import Board, Thread, Post, Ban, BanAppeal, BannedFile
+from .models import Board, BoardCategory, HomepageConfig, Thread, Post, Ban, BanAppeal, BannedFile
 from .parser import parse_post_content, build_quote_resolver_map
 from .services import (
     ban_matches_ip,
@@ -48,7 +51,11 @@ from .services import (
     create_post_report,
     delete_post_media,
     delete_post_or_file,
+    get_homepage_stats,
     hash_ip,
+    record_active_visitor,
+    render_homepage_text,
+    sanitize_homepage_url,
     BannedException,
     BannedFileException,
     DuplicateFileException,
@@ -206,11 +213,242 @@ def robots_txt(request):
     return HttpResponse("\n".join(lines) + "\n", content_type="text/plain; charset=utf-8")
 
 
+def _strip_post_markup_for_snippet(text: str, max_len: int = 140) -> str:
+    if not text:
+        return ""
+    cleaned = re.sub(r"\[/?(?:spoiler|s|code)\]", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\*\*([^\n]+?)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def _build_categorized_boards():
+    """
+    Groups all boards into custom columns & stacked segments by BoardCategory
+    (classic segmented Boards box) and builds collapsible sidebar
+    sections for /frames/nav/. Uncategorized boards always appear so no board
+    is ever omitted.
+    """
+    boards = list(
+        Board.objects.select_related('category').order_by(
+            'category__column',
+            'category__order',
+            'category__name',
+            'display_order',
+            'title',
+            'uri',
+        )
+    )
+    has_nsfw = any(b.effective_is_nsfw for b in boards)
+
+    categories_by_col = {}
+    cat_map = {}
+    uncategorized = []
+
+    for b in boards:
+        if b.category is None:
+            uncategorized.append(b)
+            continue
+        cat = b.category
+        if cat.id not in cat_map:
+            col = max(1, int(cat.column or 1))
+            entry = {
+                'id': f"cat-{cat.id}",
+                'name': cat.name,
+                'is_nsfw': cat.is_nsfw,
+                'boards': [],
+            }
+            cat_map[cat.id] = entry
+            categories_by_col.setdefault(col, []).append(entry)
+        cat_map[cat.id]['boards'].append(b)
+
+    if uncategorized:
+        fallback_name = "General" if cat_map else "Image Boards"
+        fallback_entry = {
+            'id': 'cat-general',
+            'name': fallback_name,
+            'is_nsfw': False,
+            'boards': uncategorized,
+        }
+        target_col = 1
+        while target_col in categories_by_col and target_col <= 5:
+            target_col += 1
+        if target_col > 5:
+            target_col = 1
+        categories_by_col.setdefault(target_col, []).append(fallback_entry)
+
+    non_empty_columns = [categories_by_col[c] for c in sorted(categories_by_col.keys()) if categories_by_col[c]]
+    nav_sections = [sec for col in non_empty_columns for sec in col]
+    return non_empty_columns, nav_sections, has_nsfw
+
+
+def _get_popular_threads(limit: int = 8, pop_filter: str = 'all', pop_sort: str = 'replies'):
+    limit = max(1, min(32, int(limit or 8)))
+    qs = Thread.objects.filter(is_archived=False).select_related('board', 'board__category')
+
+    if pop_filter == 'ws':
+        qs = qs.filter(board__is_nsfw=False).exclude(board__category__is_nsfw=True)
+    elif pop_filter == 'nsfw':
+        qs = qs.filter(Q(board__is_nsfw=True) | Q(board__category__is_nsfw=True))
+
+    if pop_sort == 'bump':
+        qs = qs.order_by('-last_bumped', '-post_count')
+    else:
+        qs = qs.order_by('-post_count', '-last_bumped')
+
+    threads = list(qs[:limit])
+    thread_ids = [t.id for t in threads]
+    op_map = {
+        p.thread_id: p
+        for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+    } if thread_ids else {}
+
+    cards = []
+    for t in threads:
+        op = op_map.get(t.id)
+        if not op:
+            continue
+        cards.append({
+            'thread': t,
+            'board': t.board,
+            'op': op,
+            'is_nsfw': t.board.effective_is_nsfw,
+            'snippet': _strip_post_markup_for_snippet(op.content, 130),
+            'reply_count': max(0, t.post_count - 1),
+        })
+    return cards
+
+
+def _resolve_custom_index_path() -> Path:
+    override = getattr(settings, 'CUSTOM_HOMEPAGE_PATH', None) or CUSTOM_HOMEPAGE_PATH
+    if override:
+        return Path(override)
+    return Path(settings.BASE_DIR) / 'index.html'
+
+
 def root_index(request):
-    first_board = Board.objects.order_by('uri').first()
-    if first_board:
-        return redirect('board:index', uri=first_board.uri)
-    return render(request, 'board/base.html', {'board': None})
+    record_active_visitor(get_client_ip(request))
+    hp_config = HomepageConfig.get_solo()
+
+    if hp_config.homepage_mode == 'redirect_first_board':
+        first_board = Board.objects.order_by('uri').first()
+        if first_board:
+            return redirect('board:index', uri=first_board.uri)
+        return render(request, 'board/base.html', {'board': None})
+
+    if hp_config.homepage_mode == 'custom_index':
+        custom_path = _resolve_custom_index_path()
+        if custom_path.is_file():
+            try:
+                html_content = custom_path.read_text(encoding='utf-8')
+                return HttpResponse(html_content, content_type='text/html; charset=utf-8')
+            except OSError:
+                pass
+        first_board = Board.objects.order_by('uri').first()
+        if first_board:
+            return redirect('board:index', uri=first_board.uri)
+        return render(request, 'board/base.html', {'board': None})
+
+    pop_filter = request.GET.get('pop_filter', '').strip().lower()
+    if pop_filter not in ('all', 'ws', 'nsfw'):
+        pop_filter = 'all'
+
+    pop_sort = request.GET.get('pop_sort', '').strip().lower()
+    if pop_sort not in ('replies', 'bump'):
+        pop_sort = 'replies'
+
+    board_columns, _, has_nsfw_boards = _build_categorized_boards()
+    popular_threads = (
+        _get_popular_threads(hp_config.popular_threads_count, pop_filter=pop_filter, pop_sort=pop_sort)
+        if hp_config.show_popular_threads_box
+        else []
+    )
+    stats = get_homepage_stats(hp_config) if hp_config.has_any_visible_stat() else {}
+
+    custom_boxes = {'top': [], 'middle': [], 'bottom': [], 'after_stats': []}
+    for box in hp_config.custom_boxes.filter(is_enabled=True):
+        if box.placement in custom_boxes:
+            custom_boxes[box.placement].append({
+                'id': box.id,
+                'title': box.title,
+                'content_html': render_homepage_text(box.content),
+                'header_style': box.header_style,
+                'is_dismissible': box.is_dismissible,
+            })
+
+    footer_tabs = []
+    for link in hp_config.footer_links.filter(is_enabled=True):
+        safe_url = sanitize_homepage_url(link.url)
+        if safe_url:
+            footer_tabs.append({
+                'label': link.label,
+                'url': safe_url,
+                'external': safe_url.startswith(('http://', 'https://')),
+            })
+    if not footer_tabs:
+        footer_tabs = [
+            {'label': 'Home', 'url': '/', 'external': False},
+            {'label': 'Bans', 'url': reverse('board:public_bans'), 'external': False},
+        ]
+        if hp_config.enable_frames:
+            footer_tabs.append({'label': 'Frames', 'url': reverse('board:frames'), 'external': False})
+        footer_tabs.append({'label': 'API', 'url': reverse('board:api_boards'), 'external': False})
+
+    return render(request, 'board/homepage.html', {
+        'hp_config': hp_config,
+        'intro_html': render_homepage_text(hp_config.intro_body) if hp_config.show_intro_box else '',
+        'board_columns': board_columns,
+        'has_nsfw_boards': has_nsfw_boards,
+        'popular_threads': popular_threads,
+        'pop_filter': pop_filter,
+        'pop_sort': pop_sort,
+        'stats': stats,
+        'custom_boxes': custom_boxes,
+        'footer_tabs': footer_tabs,
+        'is_framed': request.GET.get('framed') == '1',
+    })
+
+
+def frames_view(request):
+    hp_config = HomepageConfig.get_solo()
+    if not hp_config.enable_frames:
+        return redirect('board:root')
+
+    main_url = '/?framed=1'
+    requested_main = request.GET.get('main', '').strip()
+    if requested_main:
+        if (
+            requested_main.startswith('/')
+            and not requested_main.startswith('//')
+            and not requested_main.startswith('/frames')
+            and not requested_main.startswith('/admin')
+            and url_has_allowed_host_and_scheme(requested_main, allowed_hosts={request.get_host()}, require_https=request.is_secure())
+        ):
+            main_url = requested_main
+    elif hp_config.homepage_mode == 'redirect_first_board':
+        first_board = Board.objects.order_by('uri').first()
+        if first_board:
+            main_url = reverse('board:index', kwargs={'uri': first_board.uri})
+
+    return render(request, 'board/frames.html', {
+        'hp_config': hp_config,
+        'main_url': main_url,
+    })
+
+
+def frames_nav(request):
+    hp_config = HomepageConfig.get_solo()
+    if not hp_config.enable_frames:
+        raise Http404("Frames mode is disabled.")
+
+    _, nav_sections, has_nsfw_boards = _build_categorized_boards()
+    return render(request, 'board/frames_nav.html', {
+        'hp_config': hp_config,
+        'nav_sections': nav_sections,
+        'has_nsfw_boards': has_nsfw_boards,
+    })
 
 
 def public_bans(request):
@@ -904,6 +1142,7 @@ def mod_ban_user(request, uri):
 
 
 def catalog(request, uri):
+    record_active_visitor(get_client_ip(request))
     board = get_object_or_404(Board, uri=uri)
 
     if request.GET.get('reset') == '1':
@@ -993,6 +1232,7 @@ def catalog(request, uri):
 
 
 def board_index(request, uri, page=1):
+    record_active_visitor(get_client_ip(request))
     board = get_object_or_404(Board, uri=uri)
     is_staff = is_staff_check(request.user)
 
@@ -1170,6 +1410,7 @@ def _ajax_captcha_payload(is_thread: bool = False) -> dict:
 
 
 def thread_detail(request, uri, thread_id):
+    record_active_visitor(get_client_ip(request))
     thread = get_object_or_404(Thread, id=thread_id, board__uri=uri)
     board = thread.board
     is_staff = is_staff_check(request.user)

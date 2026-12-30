@@ -29,7 +29,7 @@ def _serialize_post(
     image_count: int | None = None,
 ) -> dict:
     """
-    Serializes a Post to a 4chan-compatible read-only JSON dict.
+    Serializes a Post to a standard imageboard read-only JSON dict.
     Strictly omits private fields (ip_hash, ip_subnet_hash, password, email).
     """
     dt_utc = post.created_at.astimezone(py_timezone.utc)

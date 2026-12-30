@@ -1,0 +1,477 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ hp_config.site_title }}</title>
+    <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
+    <script>
+        (function() {
+            try {
+                var tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+                if (tz && document.cookie.indexOf('user_tz=' + encodeURIComponent(tz)) === -1) {
+                    document.cookie = 'user_tz=' + encodeURIComponent(tz) + '; path=/; max-age=31536000; SameSite=Lax';
+                }
+            } catch (e) {}
+            {% if hp_config.enable_frames and not is_framed %}
+            try {
+                if (window.self === window.top && /(?:^|; )pyuchan_frames=1(?:;|$)/.test(document.cookie)) {
+                    window.location.replace("{% url 'board:frames' %}");
+                }
+            } catch (e) {}
+            {% endif %}
+        })();
+    </script>
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <script>
+        (function() {
+            var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
+            var style = m ? decodeURIComponent(m[1]) : 'burichan';
+            var link = document.getElementById('board-style');
+            if (link) {
+                var baseUrl = "{% static 'board/css/' %}";
+                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                link.href = baseUrl + cssFile + '?v=29';
+            }
+        })();
+    </script>
+</head>
+<body class="hp-body">
+    <div id="hp-doc">
+        <!-- Top Centered Site Logo -->
+        <header id="hp-header">
+            <a href="{% if is_framed %}/?framed=1{% else %}/{% endif %}" class="hp-logo-link">
+                {% if hp_config.site_logo %}
+                    <img src="{{ hp_config.site_logo.url }}" alt="{{ hp_config.site_title }}" class="hp-logo-img">
+                {% else %}
+                    <svg class="hp-logo-svg" viewBox="0 0 64 64" aria-hidden="true">
+                        <g fill="#4ca64c" stroke="#1f6f1f" stroke-width="2">
+                            <path d="M32 30 C22 10, 4 14, 14 28 C4 26, 8 44, 30 34 Z"/>
+                            <path d="M32 30 C42 10, 60 14, 50 28 C60 26, 56 44, 34 34 Z"/>
+                            <path d="M32 34 C12 42, 16 60, 28 50 C26 60, 42 56, 34 34 Z"/>
+                            <path d="M32 30 C20 6, 44 6, 32 30 Z" transform="rotate(0 32 32)"/>
+                        </g>
+                        <circle cx="32" cy="32" r="4" fill="#2d862d"/>
+                    </svg>
+                    <span class="hp-logo-title">{{ hp_config.site_title }}</span>
+                {% endif %}
+            </a>
+        </header>
+
+        <!-- Built-in Intro / About Box -->
+        {% if hp_config.show_intro_box %}
+        <section class="hp-box" id="hp-intro-box" data-dismiss-key="intro:{{ hp_config.intro_title|slugify }}">
+            <div class="hp-box-bar highlight">
+                <h2>{{ hp_config.intro_title }}</h2>
+                {% if hp_config.intro_dismissible %}
+                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-intro-box');">&times;</button>
+                {% endif %}
+            </div>
+            <div class="hp-box-content">
+                {{ intro_html }}
+            </div>
+        </section>
+        {% endif %}
+
+        <!-- Custom Boxes (Top: Above Boards) -->
+        {% for box in custom_boxes.top %}
+        <section class="hp-box" id="hp-custom-box-{{ box.id }}" data-dismiss-key="cbox:{{ box.id }}">
+            <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
+                <h2>{{ box.title }}</h2>
+                {% if box.is_dismissible %}
+                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                {% endif %}
+            </div>
+            <div class="hp-box-content">{{ box.content_html }}</div>
+        </section>
+        {% endfor %}
+
+        <!-- Boards Table -->
+        {% if hp_config.show_boards_box %}
+        <section class="hp-box" id="hp-boards-box">
+            <div class="hp-box-bar">
+                <h2>{{ hp_config.boards_box_title }}</h2>
+                <div class="hp-menu-wrap">
+                    <button type="button" class="hp-menu-btn" id="hp-boards-filter-btn" aria-expanded="false" onclick="toggleHpMenu('hp-boards-filter-menu', this);">filter &#9662;</button>
+                    <div class="hp-menu-dropdown" id="hp-boards-filter-menu">
+                        {% if hp_config.enable_frames %}
+                        <button type="button" class="hp-menu-item" id="hp-opt-frames" onclick="toggleUseFrames();">
+                            <span class="hp-menu-check" id="hp-chk-frames">{% if is_framed %}&#10003;{% endif %}</span>
+                            <span>Use Frames</span>
+                        </button>
+                        {% endif %}
+                        <button type="button" class="hp-menu-item" id="hp-opt-catalog" onclick="toggleUseCatalog();">
+                            <span class="hp-menu-check" id="hp-chk-catalog"></span>
+                            <span>Use Catalog</span>
+                        </button>
+                        {% if has_nsfw_boards %}
+                        <div class="hp-menu-sep"></div>
+                        <button type="button" class="hp-menu-item" id="hp-opt-ws" onclick="toggleWorksafeOnly();">
+                            <span class="hp-menu-check" id="hp-chk-ws"></span>
+                            <span>Worksafe Only</span>
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+            </div>
+
+            {% if board_columns %}
+            <div class="hp-boards-cols">
+                {% for col in board_columns %}
+                <div class="hp-board-col">
+                    {% for cat in col %}
+                    <div class="hp-cat-group" data-nsfw="{% if cat.is_nsfw %}1{% else %}0{% endif %}">
+                        <h3 class="hp-cat-title">
+                            {{ cat.name }}{% if cat.is_nsfw %}<span class="hp-nsfw-tag">(NSFW)</span>{% endif %}
+                        </h3>
+                        <ul class="hp-board-list">
+                            {% for b in cat.boards %}
+                            <li data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
+                                <a href="{% url 'board:index' b.uri %}"
+                                   data-index-url="{% url 'board:index' b.uri %}"
+                                   data-catalog-url="{% url 'board:catalog' b.uri %}"
+                                   class="hp-board-link"
+                                   title="/{{ b.uri }}/ - {{ b.title }}{% if b.subtitle %} ({{ b.subtitle }}){% endif %}">{{ b.title }}{% if b.is_nsfw and not cat.is_nsfw %} <span class="hp-nsfw-tag">(NSFW)</span>{% endif %}</a>
+                            </li>
+                            {% endfor %}
+                        </ul>
+                    </div>
+                    {% endfor %}
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <div class="hp-box-content">
+                <p class="hp-empty-note">No boards have been created yet. Add boards in /admin/.</p>
+            </div>
+            {% endif %}
+        </section>
+        {% endif %}
+
+        <!-- Custom Boxes (Middle: Between Boards and Popular Threads) -->
+        {% for box in custom_boxes.middle %}
+        <section class="hp-box" id="hp-custom-box-{{ box.id }}" data-dismiss-key="cbox:{{ box.id }}">
+            <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
+                <h2>{{ box.title }}</h2>
+                {% if box.is_dismissible %}
+                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                {% endif %}
+            </div>
+            <div class="hp-box-content">{{ box.content_html }}</div>
+        </section>
+        {% endfor %}
+
+        <!-- Popular Threads Table -->
+        {% if hp_config.show_popular_threads_box %}
+        <section class="hp-box" id="hp-popular-box">
+            <div class="hp-box-bar">
+                <h2>{{ hp_config.popular_threads_title }}</h2>
+                <div class="hp-menu-wrap">
+                    <button type="button" class="hp-menu-btn" id="hp-pop-options-btn" aria-expanded="false" onclick="toggleHpMenu('hp-pop-options-menu', this);">options &#9662;</button>
+                    <div class="hp-menu-dropdown" id="hp-pop-options-menu">
+                        <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter=all&amp;pop_sort={{ pop_sort }}">
+                            <span class="hp-menu-check">{% if pop_filter == 'all' %}&#10003;{% endif %}</span>
+                            <span>Show All Threads</span>
+                        </a>
+                        {% if has_nsfw_boards %}
+                        <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter=ws&amp;pop_sort={{ pop_sort }}">
+                            <span class="hp-menu-check">{% if pop_filter == 'ws' %}&#10003;{% endif %}</span>
+                            <span>Worksafe Only</span>
+                        </a>
+                        <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter=nsfw&amp;pop_sort={{ pop_sort }}">
+                            <span class="hp-menu-check">{% if pop_filter == 'nsfw' %}&#10003;{% endif %}</span>
+                            <span>NSFW Only</span>
+                        </a>
+                        {% endif %}
+                        <div class="hp-menu-sep"></div>
+                        <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter={{ pop_filter }}&amp;pop_sort=replies">
+                            <span class="hp-menu-check">{% if pop_sort == 'replies' %}&#10003;{% endif %}</span>
+                            <span>Sort by Most Replies</span>
+                        </a>
+                        <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter={{ pop_filter }}&amp;pop_sort=bump">
+                            <span class="hp-menu-check">{% if pop_sort == 'bump' %}&#10003;{% endif %}</span>
+                            <span>Sort by Recent Bump</span>
+                        </a>
+                    </div>
+                </div>
+            </div>
+
+            {% if popular_threads %}
+            <div class="hp-pop-grid">
+                {% for card in popular_threads %}
+                <div class="hp-pop-card">
+                    <div class="hp-pop-board">{{ card.board.title }}</div>
+                    <a href="{% url 'board:thread' card.board.uri card.thread.id %}" class="hp-pop-thumb-link">
+                        {% if card.op.is_spoiler and card.op.image %}
+                            <img src="{% static 'board/img/spoiler.png' %}" alt="Spoiler" class="hp-pop-thumb" loading="lazy">
+                        {% elif card.op.thumbnail_url %}
+                            <img src="{{ card.op.thumbnail_url }}" alt="Thread No. {{ card.op.post_num }}" class="hp-pop-thumb" loading="lazy">
+                        {% else %}
+                            <span class="hp-pop-no-thumb">/{{ card.board.uri }}/ No. {{ card.op.post_num }}</span>
+                        {% endif %}
+                    </a>
+                    <div class="hp-pop-teaser">
+                        <a href="{% url 'board:thread' card.board.uri card.thread.id %}">
+                            {% if card.op.subject %}<strong>{{ card.op.subject }}</strong>{% if card.snippet %}: {% endif %}{% endif %}{{ card.snippet|default:"View thread" }}
+                        </a>
+                    </div>
+                </div>
+                {% endfor %}
+            </div>
+            {% else %}
+            <div class="hp-box-content">
+                <p class="hp-empty-note" style="text-align: center;">No active threads yet.</p>
+            </div>
+            {% endif %}
+        </section>
+        {% endif %}
+
+        <!-- Custom Boxes (Bottom: Above Stats) -->
+        {% for box in custom_boxes.bottom %}
+        <section class="hp-box" id="hp-custom-box-{{ box.id }}" data-dismiss-key="cbox:{{ box.id }}">
+            <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
+                <h2>{{ box.title }}</h2>
+                {% if box.is_dismissible %}
+                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                {% endif %}
+            </div>
+            <div class="hp-box-content">{{ box.content_html }}</div>
+        </section>
+        {% endfor %}
+
+        <!-- Stats Table -->
+        {% if stats %}
+        <section class="hp-box" id="hp-stats-box">
+            <div class="hp-box-bar">
+                <h2>{{ hp_config.stats_box_title }}</h2>
+            </div>
+            <div class="hp-stats-row">
+                {% if hp_config.show_stat_total_posts %}
+                <div class="hp-stat-item">
+                    <span class="hp-stat-label">Total Posts:</span> {{ stats.total_posts_display }}
+                </div>
+                {% endif %}
+                {% if hp_config.show_stat_current_users %}
+                <div class="hp-stat-item">
+                    <span class="hp-stat-label">Current Users:</span> {{ stats.current_users_display }}
+                </div>
+                {% endif %}
+                {% if hp_config.show_stat_active_content %}
+                <div class="hp-stat-item">
+                    <span class="hp-stat-label">Active Content:</span> {{ stats.active_content }}
+                </div>
+                {% endif %}
+            </div>
+        </section>
+        {% endif %}
+
+        <!-- Custom Boxes (After Stats) -->
+        {% for box in custom_boxes.after_stats %}
+        <section class="hp-box" id="hp-custom-box-{{ box.id }}" data-dismiss-key="cbox:{{ box.id }}">
+            <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
+                <h2>{{ box.title }}</h2>
+                {% if box.is_dismissible %}
+                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                {% endif %}
+            </div>
+            <div class="hp-box-content">{{ box.content_html }}</div>
+        </section>
+        {% endfor %}
+
+        <!-- Classic Tabbed Footer -->
+        <footer id="hp-footer">
+            {% if footer_tabs %}
+            <ul class="hp-footer-tabs">
+                {% for tab in footer_tabs %}
+                <li>
+                    <a href="{{ tab.url }}"
+                       {% if tab.external %}target="_blank" rel="noopener noreferrer"{% elif tab.url == '/frames/' %}target="_top"{% endif %}>{{ tab.label }}</a>
+                </li>
+                {% endfor %}
+            </ul>
+            {% endif %}
+            <div class="hp-copyright">
+                - <a href="https://github.com/Ma-ryan/pyuchan" target="_blank" rel="noopener noreferrer">pyuchan</a> -
+                {% if hp_config.footer_copyright %}<br>{{ hp_config.footer_copyright }}{% endif %}
+            </div>
+        </footer>
+    </div>
+
+    <!-- Bottom-Right Corner Style Selector (defaults to Yotsuba B / Burichan) -->
+    <div class="hp-style-corner">
+        <label for="hp-style-selector">Style:</label>
+        <select id="hp-style-selector" class="style-selector" onchange="changeBoardStyle(this.value);">
+            <option value="burichan">Yotsuba B</option>
+            <option value="futaba">Yotsuba</option>
+            <option value="tomorrow">Tomorrow (Dark)</option>
+        </select>
+    </div>
+
+    <script>
+        (function() {
+            var styleBaseUrl = "{% static 'board/css/' %}";
+            var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
+            var prefChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_hp_prefs') : null;
+
+            function readCookie(name) {
+                var m = document.cookie.match(new RegExp('(?:^|; )' + name + '=([^;]+)'));
+                return m ? decodeURIComponent(m[1]) : '';
+            }
+
+            function writeCookie(name, value) {
+                document.cookie = name + '=' + encodeURIComponent(value) + '; path=/; max-age=31536000; SameSite=Lax';
+            }
+
+            function applyStyle(styleName, broadcast) {
+                if (styleName !== 'futaba' && styleName !== 'tomorrow') {
+                    styleName = 'burichan';
+                }
+                var link = document.getElementById('board-style');
+                if (link) {
+                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                    link.href = styleBaseUrl + cssFile + '?v=29';
+                }
+                document.querySelectorAll('.style-selector').forEach(function(el) {
+                    el.value = styleName;
+                });
+                if (broadcast) {
+                    writeCookie('pyuchan_style', styleName);
+                    if (styleChannel) {
+                        try { styleChannel.postMessage(styleName); } catch (e) {}
+                    }
+                    try { localStorage.setItem('pyuchan_style_sync', styleName + ':' + Date.now()); } catch (e) {}
+                }
+            }
+
+            window.changeBoardStyle = function(styleName) {
+                applyStyle(styleName, true);
+            };
+
+            if (styleChannel) {
+                styleChannel.onmessage = function(ev) {
+                    if (ev && ev.data) applyStyle(ev.data, false);
+                };
+            }
+            window.addEventListener('storage', function(ev) {
+                if (ev.key === 'pyuchan_style_sync' && ev.newValue) {
+                    applyStyle(ev.newValue.split(':')[0], false);
+                }
+            });
+
+            window.toggleHpMenu = function(menuId, btn) {
+                var menu = document.getElementById(menuId);
+                if (!menu) return;
+                var wasOpen = menu.classList.contains('open');
+                document.querySelectorAll('.hp-menu-dropdown.open').forEach(function(el) {
+                    el.classList.remove('open');
+                });
+                if (!wasOpen) {
+                    menu.classList.add('open');
+                    if (btn) btn.setAttribute('aria-expanded', 'true');
+                } else if (btn) {
+                    btn.setAttribute('aria-expanded', 'false');
+                }
+            };
+
+            document.addEventListener('click', function(ev) {
+                if (!ev.target.closest('.hp-menu-wrap')) {
+                    document.querySelectorAll('.hp-menu-dropdown.open').forEach(function(el) {
+                        el.classList.remove('open');
+                    });
+                }
+            });
+
+            window.dismissHpBox = function(boxId) {
+                var el = document.getElementById(boxId);
+                if (!el) return;
+                el.classList.add('is-hidden');
+                var key = el.getAttribute('data-dismiss-key');
+                if (key) {
+                    try { localStorage.setItem('pyuchan_dismiss_' + key, '1'); } catch (e) {}
+                }
+            };
+
+            function applyBoardPreferences() {
+                var useCatalog = readCookie('pyuchan_hp_catalog') === '1';
+                var wsOnly = readCookie('pyuchan_hp_ws') === '1';
+
+                var chkCat = document.getElementById('hp-chk-catalog');
+                if (chkCat) chkCat.innerHTML = useCatalog ? '&#10003;' : '';
+
+                var chkWs = document.getElementById('hp-chk-ws');
+                if (chkWs) chkWs.innerHTML = wsOnly ? '&#10003;' : '';
+
+                document.querySelectorAll('.hp-board-link').forEach(function(a) {
+                    a.href = useCatalog ? a.getAttribute('data-catalog-url') : a.getAttribute('data-index-url');
+                });
+
+                document.querySelectorAll('#hp-boards-box .hp-cat-group').forEach(function(group) {
+                    var groupNsfw = group.getAttribute('data-nsfw') === '1';
+                    var visibleItems = 0;
+                    group.querySelectorAll('li').forEach(function(li) {
+                        var isNsfw = li.getAttribute('data-nsfw') === '1';
+                        var hide = wsOnly && isNsfw;
+                        li.classList.toggle('hp-nsfw-hidden', hide);
+                        if (!hide) visibleItems++;
+                    });
+                    group.classList.toggle('hp-nsfw-hidden', wsOnly && (groupNsfw || visibleItems === 0));
+                });
+            }
+
+            window.toggleUseFrames = function() {
+                var inFrames = window.self !== window.top;
+                if (inFrames) {
+                    writeCookie('pyuchan_frames', '0');
+                    window.top.location.href = '/';
+                } else {
+                    writeCookie('pyuchan_frames', '1');
+                    window.location.href = "{% url 'board:frames' %}";
+                }
+            };
+
+            window.toggleUseCatalog = function() {
+                var next = readCookie('pyuchan_hp_catalog') === '1' ? '0' : '1';
+                writeCookie('pyuchan_hp_catalog', next);
+                applyBoardPreferences();
+                if (prefChannel) {
+                    try { prefChannel.postMessage({ type: 'prefs' }); } catch (e) {}
+                }
+            };
+
+            window.toggleWorksafeOnly = function() {
+                var next = readCookie('pyuchan_hp_ws') === '1' ? '0' : '1';
+                writeCookie('pyuchan_hp_ws', next);
+                applyBoardPreferences();
+                if (prefChannel) {
+                    try { prefChannel.postMessage({ type: 'prefs' }); } catch (e) {}
+                }
+            };
+
+            if (prefChannel) {
+                prefChannel.onmessage = function() {
+                    applyBoardPreferences();
+                };
+            }
+
+            document.addEventListener('DOMContentLoaded', function() {
+                applyStyle(readCookie('pyuchan_style') || 'burichan', false);
+                var chkFrames = document.getElementById('hp-chk-frames');
+                if (chkFrames) {
+                    chkFrames.innerHTML = (window.self !== window.top) ? '&#10003;' : '';
+                }
+                document.querySelectorAll('.hp-box[data-dismiss-key]').forEach(function(el) {
+                    var key = el.getAttribute('data-dismiss-key');
+                    try {
+                        if (localStorage.getItem('pyuchan_dismiss_' + key) === '1') {
+                            el.classList.add('is-hidden');
+                        }
+                    } catch (e) {}
+                });
+                applyBoardPreferences();
+            });
+        })();
+    </script>
+</body>
+</html>

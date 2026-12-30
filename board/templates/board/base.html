@@ -13,10 +13,10 @@
             } catch (e) {}
         })();
     </script>
-    <title>{% block title %}/{{ board.uri }}/ - {{ board.title }}{% endblock %}</title>
+    <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
     <!-- Dynamic Style Selector: Checks cookie, defaults to Burichan (Yotsuba B) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=28">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -25,7 +25,7 @@
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
                 var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                link.href = baseUrl + cssFile + '?v=28';
+                link.href = baseUrl + cssFile + '?v=29';
             }
         })();
     </script>
@@ -85,7 +85,7 @@
 
     <!-- Centered Small Footer -->
     <div class="footer-disclaimer">
-        - <a href="/">pyuchan</a> -<br>
+        - <a href="https://github.com/Ma-ryan/pyuchan" target="_blank" rel="noopener noreferrer">pyuchan</a> -<br>
         All posts and media belong to their respective authors.
     </div>
 
@@ -145,32 +145,53 @@
     <script src="{% static 'board/js/thread_updater.js' %}?v=4"></script>
     <script src="{% static 'board/js/board_qol.js' %}?v=1"></script>
     <script>
-        function changeBoardStyle(styleName) {
-            var link = document.getElementById('board-style');
-            if (link) {
-                var baseUrl = "{% static 'board/css/' %}";
-                var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                link.href = baseUrl + cssFile + '?v=28';
-            }
-            document.cookie = 'pyuchan_style=' + encodeURIComponent(styleName) + '; path=/; max-age=31536000; SameSite=Lax';
+        (function() {
+            var styleBaseUrl = "{% static 'board/css/' %}";
+            var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
 
-            // Sync all style dropdowns on the page
-            document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
-                el.value = styleName;
-            });
-        }
-
-        // Set initial dropdown state on load
-        document.addEventListener('DOMContentLoaded', function() {
-            var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
-            var activeStyle = m ? decodeURIComponent(m[1]) : 'burichan';
-            if (activeStyle !== 'futaba' && activeStyle !== 'tomorrow') {
-                activeStyle = 'burichan';
+            function applyBoardStyle(styleName, broadcast) {
+                if (styleName !== 'futaba' && styleName !== 'tomorrow') {
+                    styleName = 'burichan';
+                }
+                var link = document.getElementById('board-style');
+                if (link) {
+                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
+                    link.href = styleBaseUrl + cssFile + '?v=29';
+                }
+                document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
+                    el.value = styleName;
+                });
+                if (broadcast) {
+                    document.cookie = 'pyuchan_style=' + encodeURIComponent(styleName) + '; path=/; max-age=31536000; SameSite=Lax';
+                    if (styleChannel) {
+                        try { styleChannel.postMessage(styleName); } catch (e) {}
+                    }
+                    try { localStorage.setItem('pyuchan_style_sync', styleName + ':' + Date.now()); } catch (e) {}
+                }
             }
-            document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
-                el.value = activeStyle;
+
+            window.changeBoardStyle = function(styleName) {
+                applyBoardStyle(styleName, true);
+            };
+
+            if (styleChannel) {
+                styleChannel.onmessage = function(ev) {
+                    if (ev && ev.data) applyBoardStyle(ev.data, false);
+                };
+            }
+            window.addEventListener('storage', function(ev) {
+                if (ev.key === 'pyuchan_style_sync' && ev.newValue) {
+                    applyBoardStyle(ev.newValue.split(':')[0], false);
+                }
             });
-        });
+
+            // Set initial dropdown state on load
+            document.addEventListener('DOMContentLoaded', function() {
+                var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
+                var activeStyle = m ? decodeURIComponent(m[1]) : 'burichan';
+                applyBoardStyle(activeStyle, false);
+            });
+        })();
     </script>
 </body>
 </html>

@@ -1,17 +1,33 @@
+import os
 from datetime import timedelta
 from django import forms
 from django.contrib import admin, messages
-from django.core.exceptions import PermissionDenied
-from django.shortcuts import render
+from django.contrib.admin.widgets import FilteredSelectMultiple
+from django.core.exceptions import PermissionDenied, ValidationError
+from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.html import format_html
+from django.utils.html import format_html, format_html_join
 from django.db import transaction
 from django.db.models import F, Q
 from django.db.models.functions import Greatest
 
-from .conf import DEFAULT_BAN_DURATION_DAYS, MAX_BAN_DURATION_DAYS
-from .models import Board, Thread, Post, Ban, BanAppeal, Report, BannedFile, WordFilter, AuditLog
+from .conf import ALLOWED_IMAGE_EXTENSIONS, DEFAULT_BAN_DURATION_DAYS, MAX_BAN_DURATION_DAYS
+from .models import (
+    AuditLog,
+    Ban,
+    BanAppeal,
+    BannedFile,
+    Board,
+    BoardCategory,
+    HomepageBox,
+    HomepageConfig,
+    HomepageLink,
+    Post,
+    Report,
+    Thread,
+    WordFilter,
+)
 from .services import (
     delete_post_media,
     get_scoped_board_ids,
@@ -343,12 +359,94 @@ def mass_ban_action(modeladmin, request, queryset):
     )
 
 
+class BoardCategoryForm(forms.ModelForm):
+    boards = forms.ModelMultipleChoiceField(
+        queryset=Board.objects.all().order_by('uri'),
+        required=False,
+        widget=FilteredSelectMultiple("boards", is_stacked=False),
+        help_text="Choose which boards belong to this custom segment.",
+    )
+
+    class Meta:
+        model = BoardCategory
+        fields = ('name', 'column', 'order', 'is_nsfw', 'boards')
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        if self.instance and self.instance.pk:
+            self.fields['boards'].initial = self.instance.boards.all()
+
+    def _save_boards(self, category):
+        selected_boards = self.cleaned_data.get('boards')
+        if selected_boards is not None:
+            selected_ids = list(selected_boards.values_list('id', flat=True))
+            Board.objects.filter(category=category).exclude(id__in=selected_ids).update(category=None)
+            if selected_ids:
+                Board.objects.filter(id__in=selected_ids).update(category=category)
+
+    def save(self, commit=True):
+        category = super().save(commit=commit)
+        if commit:
+            self._save_boards(category)
+        else:
+            orig_save_m2m = self.save_m2m
+
+            def _save_m2m():
+                orig_save_m2m()
+                self._save_boards(category)
+
+            self.save_m2m = _save_m2m
+        return category
+
+
+@admin.register(BoardCategory)
+class BoardCategoryAdmin(admin.ModelAdmin):
+    form = BoardCategoryForm
+    list_display = ('name', 'column', 'order', 'is_nsfw', 'boards_summary')
+    list_editable = ('column', 'order', 'is_nsfw')
+    list_filter = ('column', 'is_nsfw')
+    search_fields = ('name',)
+    ordering = ('column', 'order', 'name')
+
+    def boards_summary(self, obj):
+        uris = list(obj.boards.order_by('display_order', 'title', 'uri').values_list('uri', flat=True))
+        return ", ".join(f"/{u}/" for u in uris) if uris else "(no boards)"
+    boards_summary.short_description = "Boards"
+
+    def has_module_permission(self, request):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_module_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_view_permission(request, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_add_permission(self, request):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_add_permission(request)
+
+    def has_delete_permission(self, request, obj=None):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_delete_permission(request, obj)
+
+
 @admin.register(Board)
 class BoardAdmin(admin.ModelAdmin):
-    list_display = ('uri', 'title', 'subtitle', 'bump_limit', 'max_pages', 'last_post_number')
+    list_display = ('uri', 'title', 'category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages', 'last_post_number')
     list_display_links = ('uri', 'title')
-    list_editable = ('bump_limit', 'max_pages')
-    search_fields = ('uri', 'title')
+    list_editable = ('category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages')
+    list_filter = ('category', 'is_nsfw')
+    list_select_related = ('category',)
+    search_fields = ('uri', 'title', 'subtitle')
     filter_horizontal = ('moderators',)
     ordering = ('uri',)
 
@@ -853,3 +951,155 @@ class BanAppealAdmin(admin.ModelAdmin):
                 denied += 1
 
         self.message_user(request, f"Denied {denied} appeal(s).")
+
+
+class HomepageConfigForm(forms.ModelForm):
+    class Meta:
+        model = HomepageConfig
+        fields = '__all__'
+
+    def clean_site_logo(self):
+        logo = self.cleaned_data.get('site_logo')
+        if logo and hasattr(logo, 'name'):
+            ext = os.path.splitext(logo.name)[1].lower()
+            if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                raise ValidationError(
+                    f"Unsupported logo image format '{ext}'. Allowed: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}"
+                )
+        return logo
+
+    def clean_popular_threads_count(self):
+        val = self.cleaned_data.get('popular_threads_count') or 8
+        return max(1, min(32, int(val)))
+
+
+class HomepageLinkForm(forms.ModelForm):
+    class Meta:
+        model = HomepageLink
+        fields = '__all__'
+
+    def clean_url(self):
+        url = (self.cleaned_data.get('url') or '').strip()
+        if not url:
+            raise ValidationError("URL is required.")
+        lower = url.lower()
+        is_safe_relative = url.startswith('/') and not url.startswith('//')
+        is_safe_http = lower.startswith('https://') or lower.startswith('http://')
+        if not (is_safe_relative or is_safe_http):
+            raise ValidationError("URL must be a relative path starting with '/' or an http(s):// URL.")
+        return url
+
+
+class HomepageBoxInline(admin.StackedInline):
+    model = HomepageBox
+    extra = 0
+    fields = ('title', 'placement', 'header_style', 'order', 'is_enabled', 'is_dismissible', 'content')
+
+
+class HomepageLinkInline(admin.TabularInline):
+    model = HomepageLink
+    form = HomepageLinkForm
+    extra = 0
+    fields = ('label', 'url', 'order', 'is_enabled')
+
+
+@admin.register(HomepageConfig)
+class HomepageConfigAdmin(admin.ModelAdmin):
+    form = HomepageConfigForm
+    inlines = [HomepageBoxInline, HomepageLinkInline]
+    readonly_fields = ('board_segments_overview',)
+    fieldsets = (
+        ("General & Mode", {
+            'fields': ('homepage_mode', 'site_title', 'site_logo', 'enable_frames'),
+            'description': (
+                "Choose whether to render the built-in classic imageboard homepage, serve a custom "
+                "index.html at the project root, or redirect directly to the first board."
+            ),
+        }),
+        ("Intro / About Table", {
+            'fields': ('show_intro_box', 'intro_title', 'intro_body', 'intro_dismissible'),
+        }),
+        ("Boards Table", {
+            'fields': ('show_boards_box', 'boards_box_title', 'board_segments_overview'),
+            'description': "Create custom board categories (segments) and assign them to columns and vertical order.",
+        }),
+        ("Popular Threads Table", {
+            'fields': ('show_popular_threads_box', 'popular_threads_title', 'popular_threads_count'),
+        }),
+        ("Stats Table", {
+            'fields': (
+                'show_stats_box',
+                'stats_box_title',
+                'show_stat_total_posts',
+                'show_stat_current_users',
+                'show_stat_active_content',
+            ),
+            'description': "Uncheck individual statistics to omit them, or uncheck 'Include Stats table' to hide the entire box.",
+        }),
+        ("Footer", {
+            'fields': ('footer_copyright',),
+        }),
+    )
+
+    def _is_global_admin(self, request):
+        return get_scoped_board_ids(request.user) is None
+
+    def board_segments_overview(self, obj):
+        cats = list(BoardCategory.objects.prefetch_related('boards').order_by('column', 'order', 'name'))
+        add_url = reverse('admin:board_boardcategory_add')
+        list_url = reverse('admin:board_boardcategory_changelist')
+        if not cats:
+            return format_html(
+                'No custom board segments yet (all boards currently appear under "Image Boards"). '
+                '<a href="{}"><strong>+ Add board category</strong></a>',
+                add_url,
+            )
+        rows = format_html_join(
+            "",
+            '<li><strong>Col {}</strong>: <a href="{}">{}</a>{} — {}</li>',
+            (
+                (
+                    c.column,
+                    reverse('admin:board_boardcategory_change', args=[c.pk]),
+                    c.name,
+                    " (NSFW)" if c.is_nsfw else "",
+                    ", ".join(f"/{b.uri}/" for b in c.boards.all().order_by('display_order', 'title', 'uri')) or "no boards",
+                )
+                for c in cats
+            ),
+        )
+        return format_html(
+            '<ul style="margin: 0 0 6px 14px; padding: 0;">{}</ul>'
+            '<a href="{}">Manage all categories</a> | <a href="{}"><strong>+ Add category</strong></a>',
+            rows,
+            list_url,
+            add_url,
+        )
+    board_segments_overview.short_description = "Custom board segments"
+
+    def has_module_permission(self, request):
+        if not self._is_global_admin(request):
+            return False
+        return super().has_module_permission(request)
+
+    def has_view_permission(self, request, obj=None):
+        if not self._is_global_admin(request):
+            return False
+        return super().has_view_permission(request, obj)
+
+    def has_change_permission(self, request, obj=None):
+        if not self._is_global_admin(request):
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+    def changelist_view(self, request, extra_context=None):
+        if not self._is_global_admin(request):
+            raise PermissionDenied("Only global administrators can edit Homepage Configuration.")
+        obj = HomepageConfig.get_solo()
+        return redirect(reverse('admin:board_homepageconfig_change', args=[obj.pk]))

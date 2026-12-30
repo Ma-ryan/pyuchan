@@ -232,6 +232,10 @@ DJANGO_HUEY = {
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.environ.get('DJANGO_MEDIA_ROOT') or os.path.join(BASE_DIR, 'media')
 
+# Allow same-origin framing for /frames/ while SecurityHeadersMiddleware
+# keeps /admin/ and /media/ strictly X-Frame-Options: DENY.
+X_FRAME_OPTIONS = 'SAMEORIGIN'
+
 # ==============================================================================
 # Production Security Settings (Enabled when DEBUG = False)
 # ==============================================================================
@@ -252,5 +256,5 @@ if not DEBUG:
     # Browser Defenses
     SECURE_CONTENT_TYPE_NOSNIFF = True
     SECURE_BROWSER_XSS_FILTER = True
-    X_FRAME_OPTIONS = 'DENY'
+    X_FRAME_OPTIONS = 'SAMEORIGIN'
     SECURE_REFERRER_POLICY = 'same-origin'
