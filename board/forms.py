@@ -203,7 +203,8 @@ class PostForm(forms.ModelForm):
             self.max_file_size = board.effective_max_file_size
             self.max_file_size_display = board.effective_max_file_size_display
             self.allowed_extensions = set(board.effective_allowed_extensions)
-            self.allow_files = board.allow_files
+            self.allow_files = board.effective_allow_files
+            self.is_kareha = board.is_kareha
             self.require_file_on_op = board.require_file_on_op
             self.allow_spoilers = board.allow_spoilers
             self.allow_empty_comment_with_file = board.effective_allow_empty_comment_with_file
@@ -216,6 +217,7 @@ class PostForm(forms.ModelForm):
             self.max_file_size_display = f"{MAX_FILE_SIZE // (1024 * 1024)} MB"
             self.allowed_extensions = {e.lower() for e in ALLOWED_EXTENSIONS}
             self.allow_files = True
+            self.is_kareha = False
             self.require_file_on_op = True
             self.allow_spoilers = True
             self.allow_empty_comment_with_file = ALLOW_EMPTY_COMMENT_WITH_FILE
@@ -309,6 +311,9 @@ class PostForm(forms.ModelForm):
 
         if uploaded_file and not content and not self.allow_empty_comment_with_file:
             self.add_error('content', 'A comment is required even when attaching a file.')
+
+        if self.is_thread and self.is_kareha and not (cleaned_data.get('subject') or '').strip():
+            self.add_error('subject', 'A thread title / subject is required to start a new thread.')
 
         if self.is_thread and self.allow_files and self.require_file_on_op and not uploaded_file and not file_has_error:
             self.add_error('file', 'An image or file is required to start a new thread.')

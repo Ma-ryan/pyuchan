@@ -1,0 +1,25 @@
+{% if post.image %}
+<div class="{% if is_op %}op-media{% else %}reply-media{% endif %} k-media">
+    {% if post.is_video %}
+        <details class="inline-media">
+            <summary>
+                <img src="{{ post.thumbnail_url }}" alt="No. {{ post.post_num }}" class="k-thumb">
+            </summary>
+            <div>
+                <span class="close-video-btn">[Close Video]</span>
+                <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                <video controls loop class="inline-video">
+                    <source src="{{ post.image.url }}">
+                </video>
+            </div>
+        </details>
+    {% else %}
+        <a href="{{ post.image.url }}" target="_blank">
+            <img src="{{ post.thumbnail_url }}" alt="No. {{ post.post_num }}" class="k-thumb{% if post.is_non_image %} file-icon{% endif %}">
+        </a>
+    {% endif %}
+    {% if post.is_playable_audio %}
+        <audio controls preload="none" class="inline-audio k-inline-audio" src="{{ post.image.url }}"></audio>
+    {% endif %}
+</div>
+{% endif %}

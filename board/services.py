@@ -626,7 +626,7 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
 
 
 def prepare_raw_upload(uploaded_file, board: Board | None = None):
-    if board is not None and not board.allow_files:
+    if board is not None and not board.effective_allow_files:
         raise ValidationError("File uploads are disabled on this board.")
 
     ext = os.path.splitext(uploaded_file.name)[1].lower()
@@ -781,7 +781,7 @@ def create_post(
             if board_cfg.forced_anonymity:
                 tripcode = ""
 
-        if file and not board_cfg.allow_files:
+        if file and not board_cfg.effective_allow_files:
             raise ValidationError("File uploads are disabled on this board.")
 
         if not content.strip() and not file:

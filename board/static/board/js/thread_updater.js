@@ -49,16 +49,16 @@ document.addEventListener('DOMContentLoaded', () => {
             const targetPost = document.getElementById('p' + targetNum);
             if (!targetPost) return;
 
-            const meta = targetPost.querySelector('.op-meta, .reply-meta');
+            const meta = targetPost.querySelector('.op-meta, .reply-meta, h3.k-reply-head');
             if (!meta) return;
 
             let backlinksSpan = meta.querySelector('.post-backlinks');
             if (!backlinksSpan) {
                 backlinksSpan = document.createElement('span');
                 backlinksSpan.className = 'post-backlinks';
-                const modControls = meta.querySelector('.mod-controls');
-                if (modControls) {
-                    meta.insertBefore(backlinksSpan, modControls);
+                const anchorBefore = meta.querySelector('.mod-controls, .k-deletebutton');
+                if (anchorBefore) {
+                    meta.insertBefore(backlinksSpan, anchorBefore);
                 } else {
                     meta.appendChild(backlinksSpan);
                 }
@@ -79,7 +79,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!posts.length) return 0;
         let maxNum = 0;
         posts.forEach(p => {
-            const num = parseInt(p.textContent.replace(/\D/g, ''), 10);
+            const raw = p.getAttribute('data-num') || p.textContent;
+            const num = parseInt(raw.replace(/\D/g, ''), 10);
             if (num > maxNum) maxNum = num;
         });
         return maxNum;

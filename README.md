@@ -1,6 +1,6 @@
 # pyuchan
 
-A lightweight, modern, and authentic imageboard engine written in Python 3 and Django. Built to serve as a high-performance, modular successor to classic imageboard scripts like Wakaba and Wakarimasen.
+A lightweight, modern, and authentic imageboard and textboard engine written in Python 3 and Django. Built to serve as a high-performance, modular successor to classic scripts like Wakaba, Kareha, and Wakarimasen.
 
 ---
 
@@ -26,7 +26,10 @@ A lightweight, modern, and authentic imageboard engine written in Python 3 and D
 
 ## Features
 
-- **Classic Styling & Themes:** Faithful Yotsuba B (Burichan, default), Yotsuba (Futaba), and Tomorrow (Dark) colour schemes with instant, cookie-persisted, cross-frame theme switching and optional per-board default themes.
+- **Classic Styling & Unified Themes:** Faithful **Yotsuba B** (Burichan), **Yotsuba** (Futaba), **Tomorrow (Dark)**, and **Headline (Kareha)** colour schemes ported across imageboards, Kareha boards, the homepage, and frames mode — with instant, cookie-persisted, cross-tab/cross-frame theme switching and optional per-board defaults (defaulting to Yotsuba B on imageboards and Headline on Kareha).
+- **Dual Board Layouts (Classic Imageboard & Kareha):**
+  - Switch any board in `/admin/` between **Classic Imageboard (Wakaba)** and **Kareha (Linear / Textboard)** layouts.
+  - Kareha mode provides the classic top thread directory, full-width linear numbered threads (`1`, `2`, `3`...) with inline per-thread reply forms on the board index, `Entire thread` / `First 100` / `101-200` / `Last 50` post-range slicing, live auto-updates, `[Del]` modal with optional file-only deletion, and full support for either text-only posting or file uploads (images, video, audio, spoilers, and inline expansion).
 - **Customizable Homepage & Frames Mode:**
   - Classic multi-box front page with admin-configurable site title (applied to browser tabs site-wide), optional custom logo, custom board category segments & columns, Popular Threads grid, and privacy-preserving stats (with per-table and per-stat omit toggles in `/admin/`, plus custom extra boxes and footer tabs).
   - Optional classic left-sidebar **Frames Mode** (`/frames/`) with resizable splitter, `[Show Directories]`, `[Show Worksafe Only]`, collapsible categories, and live style syncing.
@@ -38,7 +41,7 @@ A lightweight, modern, and authentic imageboard engine written in Python 3 and D
   - Multi-format support: images (`.jpg`, `.png`, `.gif`, `.webp`, `.jxl`), videos (`.webm`, `.mp4` with duration display and loop toggle), inline HTML5 audio playback (`.mp3`, `.ogg`, `.opus`, `.flac`, `.wav`, `.m4a`, `.aac`) + tracker modules, archives (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.bz2`, `.xz`, `.lzh`), and documents (`.pdf`, `.txt`, `.torrent`) with custom filetype icons.
   - **Lossless EXIF/metadata stripping** for JPEG, WebP, PNG, and JPEG XL (`.jxl`) without lossy re-encoding.
 - **Modern Usability:**
-  - AJAX Quick Reply window (draggable, no full-page reload on replies) with selection quoting and automatic CAPTCHA refresh.
+  - One-click `>>N` post-number quoting (plus highlighted selection quoting) into the draggable AJAX Quick Reply window (or your active top-form draft) on imageboard threads, and directly into the inline reply box on Kareha board index and thread pages.
   - Inline image/video expansion, inline audio players, and inline thread preview expansion on board index pages.
   - Live thread auto-updater with dynamic backlink injection, unread reply count in the browser tab title, and optional desktop notifications.
   - Client-side thread hiding, persistent Thread Watcher, board-wide search (`/<uri>/search/`), paginated archives (`/<uri>/archive/`), and filterable catalog (`/<uri>/catalog/`).
@@ -437,7 +440,7 @@ pyuchan exposes a CORS-enabled, read-only JSON API (strictly omitting IP/subnet 
 
 | Endpoint | Description |
 | --- | --- |
-| `GET /boards.json` | Board directory with per-board effective limits, NSFW flag, and cooldowns |
+| `GET /boards.json` | Board directory with layout (`imageboard` / `kareha`), per-board effective limits, NSFW flag, and cooldowns |
 | `GET /<uri>/catalog.json` | Paginated catalog of active threads and OP summaries |
 | `GET /<uri>/threads.json` | Compact index of thread numbers, IDs, reply counts, and last-modified timestamps |
 | `GET /<uri>/<page>.json` | Single index page with OPs and preview replies |

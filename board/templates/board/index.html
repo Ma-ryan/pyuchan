@@ -236,7 +236,7 @@
                     {% if item.op.safe_email_href %}</a>{% endif %}
                     {% if item.op.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                     {{ item.op.created_at|post_date }}
-                    <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num">No. {{ item.op.post_num }}</a>
+                    <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num" data-num="{{ item.op.post_num }}">No. {{ item.op.post_num }}</a>
                     [<a href="{% url 'board:thread' board.uri item.thread.id %}">Reply</a>]
                     [<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}">Watch</a>]
 
@@ -330,6 +330,7 @@
                                     <option value="burichan">Yotsuba B</option>
                                     <option value="futaba">Yotsuba</option>
                                     <option value="tomorrow">Tomorrow (Dark)</option>
+                                    <option value="headline">Headline (Kareha)</option>
                                 </select>
                             </label>
                         </td>

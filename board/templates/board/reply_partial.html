@@ -19,9 +19,9 @@
             {% if item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
             {{ item.post.created_at|post_date }}
             {% if is_index %}
-                <a href="{% url 'board:thread' board.uri item.post.thread_id %}?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
+                <a href="{% url 'board:thread' board.uri item.post.thread_id %}?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}" title="Quote No. {{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
             {% else %}
-                <a href="?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
+                <a href="?quote={{ item.post.post_num }}#post-box" class="post-num" data-num="{{ item.post.post_num }}" title="Quote No. {{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
             {% endif %}
 
             {% if item.backlinks %}

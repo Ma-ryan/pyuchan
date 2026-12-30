@@ -15,21 +15,23 @@
     </script>
     <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
-    <!-- Dynamic Style Selector: Checks cookie, falls back to board default or Burichan (Yotsuba B) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% else %}burichan.css{% endif %}?v=31">
+    <!-- Dynamic Style Selector: Checks cookie, falls back to board default (Yotsuba B / Headline) -->
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% elif board and board.effective_default_style == 'headline' %}headline.css{% else %}burichan.css{% endif %}?v=32">
     <script>
         (function() {
             var boardDefault = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
             var style = m ? decodeURIComponent(m[1]) : boardDefault;
+            var validStyles = { burichan: 'burichan.css', futaba: 'futaba.css', tomorrow: 'tomorrow.css', headline: 'headline.css' };
+            if (!validStyles[style]) style = boardDefault;
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                link.href = baseUrl + cssFile + '?v=31';
+                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=32';
             }
         })();
     </script>
+    {% block extra_head %}{% endblock %}
 </head>
 <body>
     <!-- Top Global Board Strip -->
@@ -142,25 +144,31 @@
     <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
     <script src="{% static 'board/js/backlinks.js' %}?v=6"></script>
     <script src="{% static 'board/js/image_expansion.js' %}?v=3"></script>
-    <script src="{% static 'board/js/quick_reply.js' %}?v=9"></script>
-    <script src="{% static 'board/js/thread_updater.js' %}?v=4"></script>
+    <script src="{% static 'board/js/quick_reply.js' %}?v=10"></script>
+    <script src="{% static 'board/js/thread_updater.js' %}?v=5"></script>
     <script src="{% static 'board/js/board_qol.js' %}?v=1"></script>
     <script>
         (function() {
             var styleBaseUrl = "{% static 'board/css/' %}";
             var boardDefaultStyle = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
+            var styleMap = { burichan: 'burichan.css', futaba: 'futaba.css', tomorrow: 'tomorrow.css', headline: 'headline.css' };
             var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
 
             function applyBoardStyle(styleName, broadcast) {
-                if (styleName !== 'futaba' && styleName !== 'tomorrow') {
-                    styleName = 'burichan';
+                if (!styleMap[styleName]) {
+                    styleName = boardDefaultStyle || 'burichan';
                 }
                 var link = document.getElementById('board-style');
                 if (link) {
-                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                    link.href = styleBaseUrl + cssFile + '?v=31';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
                 }
-                document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
+                if (document.body && document.body.classList.contains('kareha-page')) {
+                    document.body.setAttribute('data-kareha-look', styleName);
+                    document.querySelectorAll('#k-stylebox a[data-look]').forEach(function(a) {
+                        a.classList.toggle('k-active-look', a.getAttribute('data-look') === styleName);
+                    });
+                }
+                document.querySelectorAll('.style-selector, #style-selector, .k-look-select').forEach(function(el) {
                     el.value = styleName;
                 });
                 if (broadcast) {
@@ -175,6 +183,7 @@
             window.changeBoardStyle = function(styleName) {
                 applyBoardStyle(styleName, true);
             };
+            window.setKarehaLook = window.changeBoardStyle;
 
             if (styleChannel) {
                 styleChannel.onmessage = function(ev) {

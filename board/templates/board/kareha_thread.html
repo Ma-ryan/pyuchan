@@ -1,0 +1,446 @@
+{% extends 'board/base.html' %}
+{% load static board_tags %}
+
+{% block title %}/{{ board.uri }}/ - {% if posts and posts.0.post.subject %}{{ posts.0.post.subject }}{% else %}{{ board.title }}{% endif %} - {{ site_title }}{% endblock %}
+
+{% block extra_head %}
+<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=5">
+<script>
+    (function() {
+        var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
+        var defaultLook = "{{ board.effective_default_style }}";
+        var look = m ? decodeURIComponent(m[1]) : defaultLook;
+        if (['headline', 'burichan', 'futaba', 'tomorrow'].indexOf(look) === -1) look = defaultLook;
+        document.addEventListener('DOMContentLoaded', function() {
+            document.body.classList.add('kareha-page');
+            document.body.setAttribute('data-kareha-look', look);
+            document.querySelectorAll('.k-look-select').forEach(function(el) {
+                el.value = look;
+            });
+        });
+    })();
+</script>
+{% endblock %}
+
+{% block content %}
+<!-- Classic Kareha Floating Top-Left Navigation Bar (#navigation) -->
+<div id="k-navigation">
+    <strong>Navigation:</strong>
+    <a href="{% url 'board:index' board.uri %}">Return</a>
+    <a href="{% url 'board:thread' board.uri thread.id %}" class="{% if view_mode == 'all' %}k-active-slice{% endif %}">Entire thread</a>
+    <a href="{% url 'board:thread' board.uri thread.id %}?view=1-100" class="{% if view_mode == '1-100' %}k-active-slice{% endif %}">First 100 posts</a>
+    {% for r in kareha_ranges %}
+        <a href="{% url 'board:thread' board.uri thread.id %}?view={{ r.param }}" class="{% if view_mode == r.param %}k-active-slice{% endif %}">{{ r.label }}</a>
+    {% endfor %}
+    <a href="{% url 'board:thread' board.uri thread.id %}?view=l50" class="{% if view_mode == 'l50' %}k-active-slice{% endif %}">Last 50 posts</a>
+</div>
+
+{% if user.is_staff and can_mod_board and perms.board.change_thread %}
+<div class="k-mod-bar">
+    <strong>[Staff]</strong>
+    <form method="post" action="{% url 'board:mod_toggle_thread' board.uri thread.id 'sticky' %}" style="display:inline; margin: 0 3px;">
+        {% csrf_token %}
+        <button type="submit">{% if thread.is_sticky %}Unstick{% else %}Sticky{% endif %}</button>
+    </form>
+    <form method="post" action="{% url 'board:mod_toggle_thread' board.uri thread.id 'lock' %}" style="display:inline; margin: 0 3px;">
+        {% csrf_token %}
+        <button type="submit">{% if thread.is_locked %}Unlock{% else %}Lock{% endif %}</button>
+    </form>
+    <button type="button" onclick="document.getElementById('moveThreadModal').showModal();">Move</button>
+</div>
+
+<dialog id="moveThreadModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
+    <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}">
+        {% csrf_token %}
+        <div style="font-weight: bold; margin-bottom: 6px;">Move Thread to Another Board</div>
+        <p style="margin: 4px 0 8px 0;">Select target board:</p>
+        <select name="target_board_uri" id="target_board_uri" style="margin-bottom: 12px;" required>
+            {% for b in all_boards %}
+                {% if b.uri != board.uri %}
+                    <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}</option>
+                {% endif %}
+            {% endfor %}
+        </select>
+        <div>
+            <button type="submit">Move Thread</button>
+            <button type="button" onclick="document.getElementById('moveThreadModal').close();">Cancel</button>
+        </div>
+    </form>
+</dialog>
+{% endif %}
+
+<div id="k-posts">
+    <div class="thread k-thread" id="t{{ thread.id }}">
+        {% if posts %}
+        {% with op_item=posts.0 %}
+        <div class="k-thread-head">
+            <h2>
+                {{ op_item.post.subject|default:"(No Subject)" }}
+                <small>({{ total_posts }})</small>
+                {% if thread.is_sticky %} <small>[Sticky]</small>{% endif %}
+                {% if thread.is_locked %} <small>[Locked]</small>{% endif %}
+                {% if thread.is_archived %} <small>[Archived]</small>{% endif %}
+            </h2>
+            <div class="k-threadnavigation">
+                <a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">[Watch]</a>
+                <a href="{% url 'board:rules' board.uri %}">[Rules]</a>
+            </div>
+        </div>
+
+        <div class="replies">
+            <!-- Post #1 (OP) -->
+            <div class="op k-reply" id="p{{ op_item.post.post_num }}">
+                <h3 class="k-reply-head">
+                    <span class="k-replynum">
+                        <a href="?quote={{ op_item.post.post_num }}#post-box" class="post-num" data-num="{{ op_item.post.post_num }}" title="Quote No. {{ op_item.post.post_num }}">1</a>
+                    </span>
+                    Name:
+                    {% if op_item.post.safe_email_href %}<a href="{{ op_item.post.safe_email_href }}" class="post-email">{% endif %}
+                    {% if op_item.post.capcode == 'admin' %}
+                        <span class="post-name capcode-admin">{{ op_item.post.name }} ## Admin</span>
+                    {% elif op_item.post.capcode == 'mod' %}
+                        <span class="post-name capcode-mod">{{ op_item.post.name }} ## Mod</span>
+                    {% else %}
+                        <span class="post-name">{{ op_item.post.name }}</span>
+                    {% endif %}
+                    {% if op_item.post.tripcode %}<span class="post-tripcode">{{ op_item.post.tripcode }}</span>{% endif %}
+                    {% if op_item.post.safe_email_href %}</a>{% endif %}
+                    {% if op_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
+                    : {{ op_item.post.created_at|post_date }}
+                    <a href="#p{{ op_item.post.post_num }}" class="k-post-no post-quote-trigger" data-num="{{ op_item.post.post_num }}" title="Quote No. {{ op_item.post.post_num }}">No. {{ op_item.post.post_num }}</a>
+                    {% if op_item.post.image %}
+                        <span class="k-filesize">
+                            (<a href="{{ op_item.post.image.url }}" target="_blank">{{ op_item.post.file_name }}</a>,
+                            <em>{{ op_item.post.file_size|filesizeformat }}{% if op_item.post.image_width and op_item.post.image_height %}, {{ op_item.post.image_width }}x{{ op_item.post.image_height }}{% endif %}{% if op_item.post.formatted_duration %}, {{ op_item.post.formatted_duration }}{% endif %}</em>{% if op_item.post.is_spoiler %} <strong class="k-spoiler-tag">[Spoiler]</strong>{% endif %})
+                        </span>
+                    {% elif op_item.post.is_file_deleted %}
+                        <span class="k-filesize"><strong class="k-spoiler-tag">[File Deleted]</strong></span>
+                    {% endif %}
+
+                    {% if op_item.backlinks %}
+                        <span class="post-backlinks">
+                            {% for ref in op_item.backlinks %}
+                                {% if ref.board_id == board.id %}
+                                    <a href="#p{{ ref.post_num }}">&gt;&gt;{{ ref.post_num }}</a>
+                                {% else %}
+                                    <a href="/{{ ref.board.uri }}/res/{{ ref.thread_id }}/#p{{ ref.post_num }}">&gt;&gt;&gt;/{{ ref.board.uri }}/{{ ref.post_num }}</a>
+                                {% endif %}
+                            {% endfor %}
+                        </span>
+                    {% endif %}
+
+                    <span class="k-deletebutton">
+                        [<a href="javascript:void(0);" onclick="openKarehaDelModal({{ op_item.post.id }}, {{ op_item.post.post_num }}, {% if op_item.post.image %}true{% else %}false{% endif %});">Del</a>]
+                        {% if user.is_staff and can_mod_board %}
+                            {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Ban</a>]{% endif %}
+                            {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Warn</a>]{% endif %}
+                        {% endif %}
+                    </span>
+                </h3>
+                {% include 'board/kareha_media_partial.html' with post=op_item.post is_op=True %}
+                <div class="post-content k-replytext">
+                    {{ op_item.content|safe }}
+                    {% if op_item.post.mod_notice %}
+                        <div class="mod-notice">{{ op_item.post.mod_notice }}</div>
+                    {% endif %}
+                </div>
+            </div>
+            {% endwith %}
+
+            {% if sliced_omitted_count > 0 %}
+                <div class="k-repliesomitted">
+                    <span>{{ sliced_omitted_count }} earlier replies omitted.</span>
+                    <span><a href="{% url 'board:thread' board.uri thread.id %}">Entire thread</a></span>
+                </div>
+            {% endif %}
+
+            <!-- Replies -->
+            <div id="thread-replies"
+                 data-board-uri="{{ board.uri }}"
+                 data-thread-id="{{ thread.id }}"
+                 data-last-num="{% if posts %}{% with last=posts|last %}{{ last.post.post_num }}{% endwith %}{% else %}0{% endif %}">
+                {% for item in posts|slice:"1:" %}
+                    {% include 'board/kareha_reply_partial.html' with item=item is_staff=user.is_staff can_mod_board=can_mod_board board=board is_index=False %}
+                {% endfor %}
+            </div>
+
+            {% if sliced_tail_omitted > 0 %}
+                <div class="k-repliesomitted">
+                    <span>{{ sliced_tail_omitted }} newer replies omitted.</span>
+                    <span>
+                        <a href="{% url 'board:thread' board.uri thread.id %}">Entire thread</a>
+                        &nbsp;
+                        <a href="{% url 'board:thread' board.uri thread.id %}?view=l50">Last 50 posts</a>
+                    </span>
+                </div>
+            {% endif %}
+        </div>
+        {% endif %}
+
+        <!-- Live Auto-Updater Bar -->
+        {% if view_mode == 'all' or view_mode == 'l50' %}
+        <div class="k-updater-bar" id="updater-bar">
+            [<a href="javascript:void(0);" id="update-thread-btn">Update</a>]
+            <label style="margin-left: 6px; user-select: none;">
+                <input type="checkbox" id="auto-update-cb" checked> Auto
+            </label>
+            <span id="update-timer" style="margin-left: 8px;"></span>
+            <span style="float: right;">
+                Look:
+                <select class="style-selector k-look-select" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+                    <option value="headline">Headline (Kareha)</option>
+                    <option value="burichan">Yotsuba B</option>
+                    <option value="futaba">Yotsuba</option>
+                    <option value="tomorrow">Tomorrow (Dark)</option>
+                </select>
+            </span>
+        </div>
+        {% endif %}
+
+        <!-- Classic Kareha Bottom Reply Form -->
+        <div id="post-box"
+             data-forced-anon="{% if board.forced_anonymity %}1{% else %}0{% endif %}"
+             data-allow-files="{% if board.effective_allow_files %}1{% else %}0{% endif %}"
+             data-allow-spoilers="{% if board.allow_spoilers %}1{% else %}0{% endif %}"
+             data-anon-name="{{ board.effective_default_anonymous_name }}"
+             data-max-body="{{ board.effective_max_body_length }}">
+            <form method="post" action="{% url 'board:thread' board.uri thread.id %}"{% if board.effective_allow_files %} enctype="multipart/form-data"{% endif %} class="k-post-form post-form">
+                {% csrf_token %}
+                <input type="text" name="url" tabindex="-1" autocomplete="off" style="display:none;" aria-hidden="true">
+
+                {% if form.non_field_errors %}
+                    <div style="color: #af0a0f; font-weight: bold; margin-bottom: 6px;">
+                        {{ form.non_field_errors.0 }}
+                    </div>
+                {% endif %}
+
+                <table>
+                    <tbody>
+                        <tr>
+                            <td></td>
+                            <td>
+                                <div class="k-form-threadlinks" style="padding-top: 0; padding-bottom: 4px;">
+                                    <a href="{% url 'board:index' board.uri %}">Return</a>
+                                    <a href="{% url 'board:thread' board.uri thread.id %}">Entire thread</a>
+                                    {% if prev_slice %}
+                                        <a href="{% url 'board:thread' board.uri thread.id %}?view={{ prev_slice }}">Previous 100 posts</a>
+                                    {% endif %}
+                                    {% if next_slice %}
+                                        <a href="{% url 'board:thread' board.uri thread.id %}?view={{ next_slice }}">Next 100 posts</a>
+                                    {% endif %}
+                                    <a href="{% url 'board:thread' board.uri thread.id %}?view=l50">Last 50 posts</a>
+                                </div>
+                            </td>
+                        </tr>
+                        {% if thread.is_archived %}
+                            <tr>
+                                <td></td>
+                                <td><strong>This thread is archived. You cannot post in this thread any longer.</strong></td>
+                            </tr>
+                        {% elif thread.is_locked and not user.is_staff %}
+                            <tr>
+                                <td></td>
+                                <td><strong class="thread-locked-notice">This thread has been closed. You cannot post in this thread any longer.</strong></td>
+                            </tr>
+                        {% else %}
+                            <tr>
+                                <td class="k-label">{% if not board.forced_anonymity %}Name:{% else %}Link:{% endif %}</td>
+                                <td>
+                                    {% if not board.forced_anonymity %}
+                                        {{ form.name }}
+                                        Link:
+                                    {% endif %}
+                                    {{ form.email }}
+                                    <input type="submit" value="Reply">
+                                    <small style="margin-left: 6px;">
+                                        <a href="javascript:void(0);" onclick="toggleKarehaOpts(this);">More options...</a>
+                                    </small>
+                                </td>
+                            </tr>
+                            <tr class="k-more-opts" style="display: none;">
+                                <td class="k-label">Password:</td>
+                                <td>
+                                    {{ form.password }}
+                                    {% if user.is_staff and form.capcode %}
+                                        <label style="font-size: 8.5pt; margin-left: 6px;">Capcode: {{ form.capcode }}</label>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% if form.require_captcha %}
+                            <tr>
+                                <td class="k-label">Verification:</td>
+                                <td>
+                                    <input type="hidden" name="captcha_token" value="{{ captcha_token }}">
+                                    <input type="text" name="captcha" id="id_captcha" size="12" autocomplete="off" required>
+                                    <img src="{% url 'board:captcha_image' %}?token={{ captcha_token }}"
+                                         class="captcha-img"
+                                         alt="CAPTCHA"
+                                         style="vertical-align: middle; cursor: pointer; border: 1px solid #999; margin: 0 4px; height: 34px; width: auto;"
+                                         onclick="refreshCaptcha()">
+                                    <small><a href="javascript:void(0);" onclick="refreshCaptcha()">Refresh</a></small>
+                                    {% if form.captcha.errors %}
+                                        <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.captcha.errors.0 }}</div>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endif %}
+                            <tr>
+                                <td></td>
+                                <td>
+                                    {{ form.content }}
+                                    {% if form.content.errors %}
+                                        <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.content.errors.0 }}</div>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% if board.effective_allow_files %}
+                            <tr>
+                                <td class="k-label">File:</td>
+                                <td>
+                                    {{ form.file }}
+                                    {% if board.allow_spoilers %}
+                                        <label style="font-size: 8.5pt; margin-left: 6px; user-select: none;">
+                                            {{ form.spoiler }} Spoiler
+                                        </label>
+                                    {% endif %}
+                                    {% if form.file.errors %}
+                                        <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.file.errors.0 }}</div>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                            {% endif %}
+                        {% endif %}
+                    </tbody>
+                </table>
+            </form>
+        </div>
+    </div>
+</div>
+
+<!-- Single-Post Delete / Report / Staff Delete Dialog (triggered by [Del]) -->
+<dialog id="karehaDelModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
+    <form method="post" action="{% url 'board:delete_post' board.uri %}" id="kareha-del-form">
+        {% csrf_token %}
+        <input type="hidden" name="delete_post" id="kDelPostId">
+        <div style="font-weight: bold; margin-bottom: 8px;">Delete or Report Post No. <span id="kDelPostNum"></span></div>
+        <div style="margin-bottom: 6px;">
+            <label>Deletion Password: <input type="password" name="password" id="del-password" size="16"></label>
+            <label id="kDelFileOnlyWrap" style="margin-left: 6px; display: none;"><input type="checkbox" name="file_only" id="kDelFileOnly"> File only</label>
+            <button type="submit">Delete Post</button>
+            {% if user.is_staff and can_mod_board and perms.board.delete_post %}
+                <button type="submit" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">Staff Delete</button>
+            {% endif %}
+        </div>
+        <div style="margin-bottom: 8px; padding-top: 6px; border-top: 1px solid #ccc;">
+            <label>Report Reason: <input type="text" name="report_reason" size="22" placeholder="Rule violation"></label>
+            <button type="submit" formaction="{% url 'board:report_post' board.uri %}">Report</button>
+        </div>
+        <div style="text-align: right;">
+            <button type="button" onclick="document.getElementById('karehaDelModal').close();">Cancel</button>
+        </div>
+    </form>
+</dialog>
+
+{% if user.is_staff and can_mod_board and perms.board.add_ban %}
+<dialog id="banModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
+    <form method="post" action="{% url 'board:mod_ban' board.uri %}">
+        {% csrf_token %}
+        <input type="hidden" name="post_id" id="banPostId">
+        <div style="font-weight: bold; margin-bottom: 6px;">Ban Poster of No. <span id="banPostNum"></span></div>
+        <div style="margin-bottom: 4px;">
+            <label>Reason: <input type="text" name="reason" value="Rule violation" size="24"></label>
+        </div>
+        <div style="margin-bottom: 4px;">
+            <label>Duration:
+                <input type="number" name="duration_value" id="banDurationVal" value="3" min="1" style="width: 50px;">
+                <select name="duration_unit" id="banDurationUnit">
+                    <option value="hours">Hour(s)</option>
+                    <option value="days" selected>Day(s)</option>
+                    <option value="weeks">Week(s)</option>
+                </select>
+            </label>
+            <label style="margin-left: 8px;">
+                <input type="checkbox" name="is_permanent" id="banPermanent" onchange="togglePermanent(this.checked)"> Permanent
+            </label>
+        </div>
+        <div style="margin-bottom: 6px;">
+            {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
+            <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
+            <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
+            <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
+        </div>
+        <div style="margin-bottom: 8px;">
+            <label>
+                <input type="checkbox" name="attach_ban_notice" checked> Attach Notice:
+                <input type="text" name="ban_notice_text" value="(USER WAS BANNED FOR THIS POST)" size="32" style="font-size: 8pt;">
+            </label>
+        </div>
+        <div>
+            <button type="submit">Execute Ban</button>
+            <button type="button" onclick="document.getElementById('banModal').close();">Cancel</button>
+        </div>
+    </form>
+</dialog>
+<script>
+    function openBanModal(postId, postNum) {
+        document.getElementById('banPostId').value = postId;
+        document.getElementById('banPostNum').textContent = postNum;
+        document.getElementById('banPermanent').checked = false;
+        togglePermanent(false);
+        document.getElementById('banModal').showModal();
+    }
+    function togglePermanent(checked) {
+        document.getElementById('banDurationVal').disabled = checked;
+        document.getElementById('banDurationUnit').disabled = checked;
+    }
+</script>
+{% endif %}
+
+<script>
+    function toggleKarehaOpts(linkEl) {
+        var form = linkEl.closest('form');
+        if (!form) return;
+        var row = form.querySelector('.k-more-opts');
+        if (row) {
+            row.style.display = (row.style.display === 'none') ? '' : 'none';
+        }
+    }
+
+    function openKarehaDelModal(postId, postNum, hasFile) {
+        document.getElementById('kDelPostId').value = postId;
+        document.getElementById('kDelPostNum').textContent = postNum;
+        var fileWrap = document.getElementById('kDelFileOnlyWrap');
+        var fileCb = document.getElementById('kDelFileOnly');
+        if (fileWrap && fileCb) {
+            fileCb.checked = false;
+            fileWrap.style.display = hasFile ? 'inline' : 'none';
+        }
+        document.getElementById('karehaDelModal').showModal();
+    }
+
+    document.addEventListener('DOMContentLoaded', function() {
+        try {
+            var savedPass = localStorage.getItem('pyuchan_post_password');
+            if (savedPass) {
+                var delInput = document.getElementById('del-password');
+                var mainPw = document.querySelector('#post-box input[name="password"]');
+                if (delInput && !delInput.value) delInput.value = savedPass;
+                if (mainPw && !mainPw.value) mainPw.value = savedPass;
+            }
+            var postForm = document.querySelector('#post-box .post-form');
+            if (postForm) {
+                postForm.addEventListener('submit', function() {
+                    var pwInput = postForm.querySelector('input[name="password"]');
+                    if (pwInput && pwInput.value) {
+                        localStorage.setItem('pyuchan_post_password', pwInput.value);
+                    }
+                });
+            }
+        } catch (e) {}
+        {% if form.errors %}
+        var box = document.getElementById('post-box');
+        if (box) box.scrollIntoView();
+        {% endif %}
+    });
+</script>
+{% endblock %}

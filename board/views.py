@@ -762,10 +762,14 @@ def thread_updates(request, uri, thread_id):
     new_last_num = after_post_num
 
     is_index = request.GET.get('index') == '1'
+    is_kareha = thread.board.is_kareha
+    prior_count = max(1, thread.posts.filter(post_num__lte=after_post_num).count()) if is_kareha else 0
+    partial_tpl = 'board/kareha_reply_partial.html' if is_kareha else 'board/reply_partial.html'
 
-    for p in posts:
+    for idx, p in enumerate(posts, start=1):
         item = {
             'post': p,
+            'local_num': prior_count + idx if is_kareha else None,
             'content': parse_post_content(
                 p.content,
                 board_uri=uri,
@@ -776,7 +780,7 @@ def thread_updates(request, uri, thread_id):
             ),
             'backlinks': list(p.backlinks.all()),
         }
-        html_payload += render_to_string('board/reply_partial.html', {
+        html_payload += render_to_string(partial_tpl, {
             'item': item,
             'is_staff': is_staff,
             'can_mod_board': can_mod_board,
@@ -1363,6 +1367,7 @@ def board_index(request, uri, page=1):
     for td in threads_data:
         op = td['op']
         op_num = op.post_num if op else None
+        start_local = 2 + td['omitted_count']
 
         thread_previews.append({
             'thread': td['thread'],
@@ -1381,6 +1386,7 @@ def board_index(request, uri, page=1):
             'replies': [
                 {
                     'post': r,
+                    'local_num': start_local + idx,
                     'content': parse_post_content(
                         r.content,
                         board_uri=uri,
@@ -1391,7 +1397,7 @@ def board_index(request, uri, page=1):
                     ),
                     'backlinks': list(r.backlinks.all())
                 }
-                for r in td['preview_replies']
+                for idx, r in enumerate(td['preview_replies'])
             ],
         })
 
@@ -1399,14 +1405,40 @@ def board_index(request, uri, page=1):
     if board.is_captcha_required(is_thread=True):
         _, captcha_token = generate_captcha_challenge()
 
-    return render(request, 'board/index.html', {
+    kareha_thread_index = []
+    if board.is_kareha:
+        dir_cap = min(board.max_pages * board.effective_threads_per_page, 150) if board.max_pages > 0 else 150
+        dir_threads = list(thread_queryset[:dir_cap])
+        dir_ids = [t.id for t in dir_threads]
+        dir_ops = {
+            p.thread_id: p
+            for p in Post.objects.filter(thread_id__in=dir_ids, is_op=True)
+        } if dir_ids else {}
+        page_thread_id_set = set(thread_ids)
+        for idx, t in enumerate(dir_threads, start=1):
+            d_op = dir_ops.get(t.id)
+            if not d_op:
+                continue
+            title_text = (d_op.subject or "").strip() or _strip_post_markup_for_snippet(d_op.content, 50) or f"Thread #{t.id}"
+            kareha_thread_index.append({
+                'index_num': idx,
+                'thread': t,
+                'title': title_text,
+                'post_count': t.post_count,
+                'on_current_page': t.id in page_thread_id_set,
+            })
+
+    template_name = 'board/kareha_index.html' if board.is_kareha else 'board/index.html'
+    return render(request, template_name, {
         'board': board,
         'thread_previews': thread_previews,
+        'kareha_thread_index': kareha_thread_index,
         'page_obj': page_obj,
         'page_range': display_page_range,
         'has_next_page': has_next_page,
         'form': form,
         'captcha_token': captcha_token,
+        'reply_requires_captcha': board.is_captcha_required(is_thread=False),
         'board_announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
         'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),
@@ -1515,15 +1547,72 @@ def thread_detail(request, uri, thread_id):
 
         form = PostForm(initial=initial_data, is_thread=False, user=request.user, board=board)
 
-    posts = list(thread.posts.prefetch_related('backlinks__board').order_by('post_num'))
-    op_post = posts[0] if posts else None
+    all_posts = list(thread.posts.prefetch_related('backlinks__board').order_by('post_num'))
+    total_posts = len(all_posts)
+    op_post = all_posts[0] if all_posts else None
     op_num = op_post.post_num if op_post else None
 
+    view_mode = request.GET.get('view', 'all').strip().lower()
+    sliced_omitted_count = 0
+    sliced_tail_omitted = 0
+    kareha_ranges = []
+    prev_slice = ""
+    next_slice = ""
+
+    if board.is_kareha and total_posts > 100:
+        for start_i in range(101, total_posts + 1, 100):
+            end_i = min(start_i + 99, total_posts)
+            kareha_ranges.append({
+                'label': f"{start_i}-",
+                'param': f"{start_i}-{end_i}",
+            })
+
+    range_match = re.fullmatch(r"(\d+)-(\d+)", view_mode) if board.is_kareha else None
+
+    if board.is_kareha and view_mode == 'l50' and total_posts > 51:
+        numbered_posts = [(1, all_posts[0])] + [
+            (total_posts - 50 + 1 + idx, p)
+            for idx, p in enumerate(all_posts[-50:])
+        ]
+        sliced_omitted_count = total_posts - 51
+        first_shown = total_posts - 50 + 1
+        if first_shown > 2:
+            prev_end = first_shown - 1
+            prev_start = max(1, prev_end - 99)
+            prev_slice = f"{prev_start}-{prev_end}"
+    elif range_match and total_posts > 0:
+        r_start = max(1, int(range_match.group(1)))
+        r_end = min(total_posts, int(range_match.group(2)))
+        if r_start > r_end:
+            r_start, r_end = 1, min(100, total_posts)
+        view_mode = f"{r_start}-{r_end}"
+        if r_start > 1:
+            numbered_posts = [(1, all_posts[0])] + [
+                (i, all_posts[i - 1]) for i in range(r_start, r_end + 1)
+            ]
+            sliced_omitted_count = r_start - 2
+        else:
+            numbered_posts = [(i, all_posts[i - 1]) for i in range(1, r_end + 1)]
+        sliced_tail_omitted = max(0, total_posts - r_end)
+        if r_start > 1:
+            p_end = r_start - 1
+            p_start = max(1, p_end - 99)
+            prev_slice = f"{p_start}-{p_end}"
+        if r_end < total_posts:
+            n_start = r_end + 1
+            n_end = min(total_posts, n_start + 99)
+            next_slice = f"{n_start}-{n_end}"
+    else:
+        view_mode = 'all'
+        numbered_posts = [(idx, p) for idx, p in enumerate(all_posts, start=1)]
+
+    posts = [p for _, p in numbered_posts]
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
 
     rendered_posts = [
         {
             'post': p,
+            'local_num': local_num,
             'content': parse_post_content(
                 p.content,
                 board_uri=uri,
@@ -1534,17 +1623,25 @@ def thread_detail(request, uri, thread_id):
             ),
             'backlinks': list(p.backlinks.all()),
         }
-        for p in posts
+        for local_num, p in numbered_posts
     ]
 
     captcha_token = ""
     if board.is_captcha_required(is_thread=False):
         _, captcha_token = generate_captcha_challenge()
 
-    return render(request, 'board/thread.html', {
+    template_name = 'board/kareha_thread.html' if board.is_kareha else 'board/thread.html'
+    return render(request, template_name, {
         'board': board,
         'thread': thread,
         'posts': rendered_posts,
+        'total_posts': total_posts,
+        'view_mode': view_mode,
+        'sliced_omitted_count': sliced_omitted_count,
+        'sliced_tail_omitted': sliced_tail_omitted,
+        'kareha_ranges': kareha_ranges,
+        'prev_slice': prev_slice,
+        'next_slice': next_slice,
         'form': form,
         'captcha_token': captcha_token,
         'board_announcement_html': render_homepage_text(board.announcement) if board.announcement else '',

@@ -176,7 +176,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (mainCapcode) {
             const capcodeClone = mainCapcode.cloneNode(true);
             capcodeClone.removeAttribute('id');
-            qrForm.insertBefore(capcodeClone, box.querySelector('input[name="name"]'));
+            qrForm.insertBefore(capcodeClone, box.querySelector('input[name="name"], input[name="email"]'));
         }
 
         const savedPass = getSavedPassword();
@@ -225,35 +225,82 @@ document.addEventListener('DOMContentLoaded', () => {
         return qrBox;
     }
 
+    function insertQuoteIntoTextarea(textarea, postNum, selectedText) {
+        let quote = `>>${postNum}\n`;
+        if (selectedText) {
+            quote += selectedText.split('\n').map(l => `>${l}`).join('\n') + '\n';
+        }
+        const start = typeof textarea.selectionStart === 'number' ? textarea.selectionStart : textarea.value.length;
+        const end = typeof textarea.selectionEnd === 'number' ? textarea.selectionEnd : textarea.value.length;
+        const before = textarea.value.slice(0, start);
+        const after = textarea.value.slice(end);
+        const prefix = (before && !before.endsWith('\n')) ? '\n' : '';
+        const inserted = prefix + quote;
+        textarea.value = before + inserted + after;
+        const cursor = start + inserted.length;
+        textarea.focus();
+        if (typeof textarea.setSelectionRange === 'function') {
+            textarea.setSelectionRange(cursor, cursor);
+        }
+    }
+
     document.addEventListener('click', (e) => {
-        const postNumLink = e.target.closest('.post-num');
+        if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+
+        const postNumLink = e.target.closest('.post-num, .post-quote-trigger');
         if (!postNumLink) return;
 
-        const isThreadView = !!document.getElementById('thread-replies');
+        const postNum = postNumLink.getAttribute('data-num') || postNumLink.textContent.replace(/\D/g, '');
+        if (!postNum) return;
 
-        // Guard: Do not open Quick Reply if not in a thread, or if posting is disabled (locked/archived)
-        if (!isThreadView || !document.getElementById('post-box')) {
+        const sel = window.getSelection ? window.getSelection().toString().trim() : '';
+
+        // Kareha layout: insert directly into the thread's inline reply textarea
+        // (works both on the Kareha board index per-thread forms and inside Kareha threads)
+        if (document.body.classList.contains('kareha-page') || document.getElementById('k-posts')) {
+            const threadEl = postNumLink.closest('.k-thread');
+            const inlineTextarea = threadEl && threadEl.querySelector('.k-inline-form textarea[name="content"]');
+            const threadTextarea = document.getElementById('thread-replies')
+                ? document.querySelector('#post-box textarea[name="content"]')
+                : null;
+            const targetTextarea = inlineTextarea || threadTextarea;
+            if (!targetTextarea) return;
+
+            e.preventDefault();
+            if (inlineTextarea && targetTextarea.rows < 8) {
+                targetTextarea.rows = 8;
+            }
+            if (typeof window.loadKarehaFormCaptcha === 'function') {
+                const formEl = targetTextarea.closest('form');
+                if (formEl) window.loadKarehaFormCaptcha(formEl);
+            }
+            insertQuoteIntoTextarea(targetTextarea, postNum, sel);
+            return;
+        }
+
+        // Standard imageboard layout: inside a thread with replies enabled
+        const isThreadView = !!document.getElementById('thread-replies');
+        const postBox = document.getElementById('post-box');
+        const mainTextarea = postBox && postBox.querySelector('textarea[name="content"]');
+
+        // Guard: Do not intercept on board index or when posting is disabled (locked/archived)
+        if (!isThreadView || !postBox || !mainTextarea) {
             return;
         }
 
         e.preventDefault();
+
+        // If user already started typing in the static top form while Quick Reply is closed,
+        // insert into their active draft instead of opening a separate empty Quick Reply box.
+        const qrVisible = qrBox && qrBox.style.display !== 'none';
+        if (!qrVisible && mainTextarea.value.trim().length > 0) {
+            insertQuoteIntoTextarea(mainTextarea, postNum, sel);
+            return;
+        }
+
         const box = createQuickReply();
         box.style.display = 'block';
-
-        const postNum = postNumLink.getAttribute('data-num') || postNumLink.textContent.replace(/\D/g, '');
         const textarea = box.querySelector('textarea[name="content"]');
-
-        const sel = window.getSelection().toString().trim();
-        let quote = `>>${postNum}\n`;
-        if (sel) {
-            quote += sel.split('\n').map(l => `>${l}`).join('\n') + '\n';
-        }
-
-        if (textarea.value && !textarea.value.endsWith('\n')) {
-            textarea.value += '\n';
-        }
-        textarea.value += quote;
-        textarea.focus();
-        textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
+        insertQuoteIntoTextarea(textarea, postNum, sel);
     });
 });

@@ -193,10 +193,16 @@ class BoardCategory(models.Model):
 
 class Board(models.Model):
     STYLE_CHOICES = [
-        ('', 'Site default (Yotsuba B)'),
+        ('', 'Board default (Yotsuba B for imageboards, Headline for Kareha)'),
         ('burichan', 'Yotsuba B'),
         ('futaba', 'Yotsuba'),
         ('tomorrow', 'Tomorrow (Dark)'),
+        ('headline', 'Headline (Kareha)'),
+    ]
+
+    LAYOUT_CHOICES = [
+        ('imageboard', 'Classic Imageboard (Wakaba)'),
+        ('kareha', 'Kareha (Linear / Textboard)'),
     ]
 
     uri = models.SlugField(max_length=8, unique=True)
@@ -217,6 +223,12 @@ class Board(models.Model):
     is_nsfw = models.BooleanField(
         default=False,
         help_text="Mark board as Not Safe For Work (hidden when Worksafe Only filter is active).",
+    )
+    layout = models.CharField(
+        max_length=16,
+        choices=LAYOUT_CHOICES,
+        default='imageboard',
+        help_text="Board layout style. Kareha uses a linear discussion layout with a thread directory and per-thread inline reply forms; use 'Allow files' below to toggle file uploads.",
     )
     default_style = models.CharField(
         max_length=16,
@@ -360,12 +372,22 @@ class Board(models.Model):
     )
 
     @property
+    def is_kareha(self) -> bool:
+        return self.layout == 'kareha'
+
+    @property
+    def effective_allow_files(self) -> bool:
+        return bool(self.allow_files)
+
+    @property
     def effective_is_nsfw(self) -> bool:
         return self.is_nsfw or bool(self.category and self.category.is_nsfw)
 
     @property
     def effective_default_style(self) -> str:
-        return self.default_style if self.default_style in ('burichan', 'futaba', 'tomorrow') else 'burichan'
+        if self.default_style in ('burichan', 'futaba', 'tomorrow', 'headline'):
+            return self.default_style
+        return 'headline' if self.is_kareha else 'burichan'
 
     @property
     def effective_default_anonymous_name(self) -> str:
@@ -379,7 +401,7 @@ class Board(models.Model):
 
     @property
     def effective_allowed_extensions(self) -> list[str]:
-        if not self.allow_files:
+        if not self.effective_allow_files:
             return []
         global_allowed = [ext.lower() for ext in ALLOWED_EXTENSIONS]
         global_set = set(global_allowed)
@@ -419,7 +441,7 @@ class Board(models.Model):
 
     @property
     def effective_file_summary(self) -> str:
-        if not self.allow_files:
+        if not self.effective_allow_files:
             return "File uploads are disabled on this board."
         raw_override = (self.allowed_extensions or "").strip()
         exts = self.effective_allowed_extensions

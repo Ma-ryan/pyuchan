@@ -46,6 +46,10 @@
             <table class="board-limits-table">
                 <tbody>
                     <tr>
+                        <th>Board Layout</th>
+                        <td>{{ board.get_layout_display }}</td>
+                    </tr>
+                    <tr>
                         <th>Board Classification</th>
                         <td>{% if board.effective_is_nsfw %}<strong style="color: #af0a0f;">NSFW</strong>{% else %}Worksafe{% endif %}</td>
                     </tr>
@@ -62,7 +66,7 @@
                     <tr>
                         <th>File Uploads</th>
                         <td>
-                            {% if board.allow_files %}
+                            {% if board.effective_allow_files %}
                                 Enabled &mdash; {{ board.effective_file_summary }}<br>
                                 Max file size: <strong>{{ board.effective_max_file_size_display }}</strong> |
                                 File required for new threads: <strong>{% if board.require_file_on_op %}Yes{% else %}No (text-only OPs allowed){% endif %}</strong> |
@@ -76,7 +80,7 @@
                         <th>Comment Limit</th>
                         <td>
                             Max <strong>{{ board.effective_max_body_length }}</strong> characters
-                            {% if board.allow_files %}
+                            {% if board.effective_allow_files %}
                                 ({% if board.effective_allow_empty_comment_with_file %}empty comment allowed with file{% else %}comment required with file{% endif %})
                             {% endif %}
                         </td>
@@ -130,6 +134,7 @@
             <option value="burichan">Yotsuba B</option>
             <option value="futaba">Yotsuba</option>
             <option value="tomorrow">Tomorrow (Dark)</option>
+            <option value="headline">Headline (Kareha)</option>
         </select>
     </label>
 </div>

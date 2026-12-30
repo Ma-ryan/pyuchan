@@ -516,17 +516,17 @@ class BoardAdminForm(forms.ModelForm):
 @admin.register(Board)
 class BoardAdmin(admin.ModelAdmin):
     form = BoardAdminForm
-    list_display = ('uri', 'title', 'category', 'display_order', 'is_nsfw', 'forced_anonymity', 'allow_files', 'bump_limit', 'max_pages', 'last_post_number')
+    list_display = ('uri', 'title', 'layout', 'category', 'display_order', 'is_nsfw', 'forced_anonymity', 'allow_files', 'bump_limit', 'max_pages', 'last_post_number')
     list_display_links = ('uri', 'title')
-    list_editable = ('category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages')
-    list_filter = ('category', 'is_nsfw', 'forced_anonymity', 'allow_files', 'default_style')
+    list_editable = ('layout', 'category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages')
+    list_filter = ('layout', 'category', 'is_nsfw', 'forced_anonymity', 'allow_files', 'default_style')
     list_select_related = ('category',)
     search_fields = ('uri', 'title', 'subtitle', 'rules')
     filter_horizontal = ('moderators',)
     ordering = ('uri',)
     fieldsets = (
         ("General", {
-            'fields': ('uri', 'title', 'subtitle', 'category', 'display_order', 'is_nsfw', 'default_style'),
+            'fields': ('uri', 'title', 'subtitle', 'layout', 'category', 'display_order', 'is_nsfw', 'default_style'),
         }),
         ("Rules & Announcement", {
             'fields': ('announcement', 'rules'),

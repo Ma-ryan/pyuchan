@@ -1810,3 +1810,241 @@ class PyuchanSecurityAndBugTests(TestCase):
         self.assertFalse(bad_form.is_valid())
         self.assertIn("allowed_extensions", bad_form.errors)
         self.assertIn("max_file_size_mb", bad_form.errors)
+
+    # --- 18. Kareha Textboard Layout ---
+
+    def test_kareha_textboard_layout_slicing_and_updates(self):
+        # 1. File-enabled Kareha board (files optional on OP)
+        dis = Board.objects.create(
+            uri="dis",
+            title="Discussion",
+            layout="kareha",
+            allow_files=True,
+            require_file_on_op=False,
+            allow_spoilers=True,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+        self.assertTrue(dis.is_kareha)
+        self.assertTrue(dis.effective_allow_files)
+
+        # Subject is still required on new Kareha threads
+        form_no_subj = PostForm(data={"content": "Missing subject"}, is_thread=True, board=dis)
+        self.assertFalse(form_no_subj.is_valid())
+        self.assertIn("subject", form_no_subj.errors)
+
+        # File upload succeeds on Kareha thread creation and replies
+        op_png = SimpleUploadedFile("op_art.png", _make_png_bytes(12, 12), content_type="image/png")
+        with patch("board.services.check_ip_reputation"):
+            r_post = self.client.post(
+                reverse("board:index", args=[dis.uri]),
+                {
+                    "subject": "First Kareha Topic",
+                    "content": "Opening discussion body",
+                    "file": op_png,
+                    "password": "secret",
+                },
+                REMOTE_ADDR="198.51.100.210",
+            )
+        self.assertEqual(r_post.status_code, 302)
+        thread = Thread.objects.get(board=dis)
+        op = thread.posts.get(is_op=True)
+        self.assertTrue(bool(op.image))
+        self.assertEqual(op.file_name, "op_art.png")
+
+        # Reply with a spoilered image inside the Kareha thread
+        reply_png = SimpleUploadedFile("reply_pic.png", _make_png_bytes(16, 16), content_type="image/png")
+        with patch("board.services.check_ip_reputation"):
+            r_rep = self.client.post(
+                reverse("board:thread", args=[dis.uri, thread.id]),
+                {
+                    "content": "Reply with attachment",
+                    "file": reply_png,
+                    "spoiler": "on",
+                    "password": "secret",
+                },
+                REMOTE_ADDR="198.51.100.211",
+            )
+        self.assertEqual(r_rep.status_code, 302)
+        first_reply = thread.posts.get(is_op=False)
+        self.assertTrue(bool(first_reply.image))
+        self.assertTrue(first_reply.is_spoiler)
+
+        # Seed 54 more replies (total 56 posts) to verify Last 50 (?view=l50) slicing & local numbering
+        replies_bulk = [
+            Post(
+                board=dis,
+                thread=thread,
+                post_num=first_reply.post_num + i,
+                is_op=False,
+                name="Anonymous",
+                content=f"Kareha reply #{i + 1}",
+                ip_hash="khash",
+            )
+            for i in range(1, 55)
+        ]
+        Post.objects.bulk_create(replies_bulk)
+        thread.post_count = 56
+        thread.save(update_fields=["post_count"])
+
+        # Index renders authentic Kareha template with multipart file inputs and OP thumbnail
+        r_idx = self.client.get(reverse("board:index", args=[dis.uri]))
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertContains(r_idx, "kareha.css")
+        self.assertContains(r_idx, "Board look:")
+        self.assertContains(r_idx, "First Kareha Topic")
+        self.assertContains(r_idx, "Last 50 posts")
+        self.assertContains(r_idx, "Create new thread")
+        self.assertContains(r_idx, 'data-allow-files="1"')
+        self.assertContains(r_idx, 'enctype="multipart/form-data"')
+        self.assertContains(r_idx, 'type="file"')
+        self.assertContains(r_idx, "op_art.png")
+        self.assertContains(r_idx, 'class="op-media k-media"')
+        self.assertContains(r_idx, f'class="k-post-no post-quote-trigger" data-num="{op.post_num}"')
+
+        # Thread detail (?view=all) renders both OP image and spoilered reply image
+        r_all = self.client.get(reverse("board:thread", args=[dis.uri, thread.id]))
+        self.assertEqual(r_all.status_code, 200)
+        self.assertContains(r_all, "op_art.png")
+        self.assertContains(r_all, "reply_pic.png")
+        self.assertContains(r_all, "[Spoiler]")
+        self.assertContains(r_all, 'class="reply-media k-media"')
+
+        # Thread detail (?view=l50) keeps OP #1 + last 50 replies (#7..#56) and reports 5 omitted
+        r_l50 = self.client.get(f"{reverse('board:thread', args=[dis.uri, thread.id])}?view=l50")
+        self.assertEqual(r_l50.status_code, 200)
+        self.assertContains(r_l50, "kareha.css")
+        self.assertContains(r_l50, "5 earlier replies omitted")
+        self.assertContains(r_l50, "Opening discussion body")
+        self.assertNotContains(r_l50, "Reply with attachment")
+        self.assertContains(r_l50, "Kareha reply #55")
+        self.assertContains(r_l50, ">56</a>")
+        self.assertContains(r_l50, f'class="k-post-no post-quote-trigger" data-num="{first_reply.post_num + 54}"')
+        self.assertContains(r_l50, 'id="update-thread-btn"')
+
+        # ?quote=N query param pre-fills >>N in Kareha thread reply box
+        r_q = self.client.get(f"{reverse('board:thread', args=[dis.uri, thread.id])}?quote={first_reply.post_num}")
+        self.assertContains(r_q, f"&gt;&gt;{first_reply.post_num}")
+
+        # Range slice (?view=10-20) renders OP #1 + posts #10..#20
+        r_slice = self.client.get(f"{reverse('board:thread', args=[dis.uri, thread.id])}?view=10-20")
+        self.assertEqual(r_slice.status_code, 200)
+        self.assertContains(r_slice, "8 earlier replies omitted")
+        self.assertContains(r_slice, "36 newer replies omitted")
+        self.assertContains(r_slice, "Kareha reply #9")
+        self.assertContains(r_slice, "Kareha reply #19")
+
+        # Live thread_updates returns Kareha reply partial with exact local_num=56
+        r_upd = self.client.get(
+            f"{reverse('board:thread_updates', args=[dis.uri, thread.id])}?after={first_reply.post_num + 53}"
+        )
+        self.assertEqual(r_upd.status_code, 200)
+        upd_json = r_upd.json()
+        self.assertEqual(upd_json["count"], 1)
+        self.assertIn("k-reply", upd_json["html"])
+        self.assertIn(">56</a>", upd_json["html"])
+
+        # File-only delete works on Kareha posts and shows [File Deleted]
+        r_fdel = self.client.post(
+            reverse("board:delete_post", args=[dis.uri]),
+            {"delete_post": str(first_reply.id), "password": "secret", "file_only": "on"},
+        )
+        self.assertEqual(r_fdel.status_code, 302)
+        first_reply.refresh_from_db()
+        self.assertFalse(bool(first_reply.image))
+        self.assertTrue(first_reply.is_file_deleted)
+        r_after_fdel = self.client.get(reverse("board:thread", args=[dis.uri, thread.id]))
+        self.assertContains(r_after_fdel, "[File Deleted]")
+
+        # /boards.json & /dis/rules/ reflect Kareha layout with file uploads enabled
+        boards_map = {b["board"]: b for b in self.client.get(reverse("board:api_boards")).json()["boards"]}
+        self.assertEqual(boards_map["dis"]["layout"], "kareha")
+        self.assertEqual(boards_map["dis"]["text_only"], 0)
+        self.assertEqual(boards_map["dis"]["spoilers"], 1)
+        r_rules = self.client.get(reverse("board:rules", args=[dis.uri]))
+        self.assertContains(r_rules, "Kareha (Linear / Textboard)")
+        self.assertContains(r_rules, "Enabled")
+
+        # 2. Text-only Kareha board (allow_files=False) still rejects uploads cleanly
+        txt_k = Board.objects.create(
+            uri="txtk",
+            title="Text Only Kareha",
+            layout="kareha",
+            allow_files=False,
+        )
+        self.assertFalse(txt_k.effective_allow_files)
+        blocked_png = SimpleUploadedFile("nope.png", _make_png_bytes(), content_type="image/png")
+        form_blocked = PostForm(
+            data={"subject": "Topic", "content": "With file"},
+            files={"file": blocked_png},
+            is_thread=True,
+            board=txt_k,
+        )
+        self.assertFalse(form_blocked.is_valid())
+        self.assertIn("file", form_blocked.errors)
+        r_txt_idx = self.client.get(reverse("board:index", args=[txt_k.uri]))
+        self.assertContains(r_txt_idx, 'data-allow-files="0"')
+        self.assertNotContains(r_txt_idx, 'type="file"')
+        r_txt_rules = self.client.get(reverse("board:rules", args=[txt_k.uri]))
+        self.assertContains(r_txt_rules, "text-only board")
+
+    def test_unified_four_themes_across_imageboards_kareha_and_homepage(self):
+        """All 4 stylesheets (Yotsuba B, Yotsuba, Tomorrow, Headline) work uniformly across layouts."""
+        # Default imageboard renders burichan.css and offers Headline (Kareha) in its style selector
+        self.board_a.default_style = ""
+        self.board_a.save(update_fields=["default_style"])
+        self.assertEqual(self.board_a.effective_default_style, "burichan")
+        r_img_default = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertContains(r_img_default, "burichan.css")
+        self.assertContains(r_img_default, '<option value="headline">Headline (Kareha)</option>')
+
+        # Imageboard with default_style='headline' renders headline.css out of the box
+        self.board_a.default_style = "headline"
+        self.board_a.save(update_fields=["default_style"])
+        self.assertEqual(self.board_a.effective_default_style, "headline")
+        r_img_hl = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertContains(r_img_hl, "headline.css")
+        self.assertNotContains(r_img_hl, "kareha.css")
+
+        # Catalog, archive, search, rules, bans, and homepage all expose the Headline style option
+        for url in (
+            reverse("board:catalog", args=[self.board_a.uri]),
+            reverse("board:archive", args=[self.board_a.uri]),
+            reverse("board:search", args=[self.board_a.uri]),
+            reverse("board:rules", args=[self.board_a.uri]),
+            reverse("board:public_bans"),
+            reverse("board:root"),
+        ):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 200, url)
+            self.assertContains(r, '<option value="headline">Headline (Kareha)</option>')
+
+        # Frames shell and nav sidebar include headline.css in their theme maps
+        r_frames = self.client.get(reverse("board:frames"))
+        r_nav = self.client.get(reverse("board:frames_nav"))
+        self.assertContains(r_frames, "headline.css")
+        self.assertContains(r_nav, "headline.css")
+
+        # Kareha board defaults to headline.css when default_style is blank,
+        # and honours an imageboard default_style (e.g. burichan) when set in admin
+        kboard = Board.objects.create(
+            uri="prog",
+            title="Programming",
+            layout="kareha",
+        )
+        self.assertEqual(kboard.effective_default_style, "headline")
+        r_k_default = self.client.get(reverse("board:index", args=[kboard.uri]))
+        self.assertContains(r_k_default, "headline.css")
+        self.assertContains(r_k_default, "kareha.css")
+        self.assertContains(r_k_default, "data-look=\"burichan\"")
+        self.assertContains(r_k_default, "data-look=\"futaba\"")
+        self.assertContains(r_k_default, "data-look=\"tomorrow\"")
+
+        kboard.default_style = "burichan"
+        kboard.save(update_fields=["default_style"])
+        self.assertEqual(kboard.effective_default_style, "burichan")
+        r_k_buri = self.client.get(reverse("board:index", args=[kboard.uri]))
+        self.assertContains(r_k_buri, "burichan.css")
+        self.assertContains(r_k_buri, 'var defaultLook = "burichan"')

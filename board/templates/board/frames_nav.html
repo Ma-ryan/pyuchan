@@ -4,17 +4,17 @@
 <head>
     <meta charset="UTF-8">
     <title>{{ hp_config.site_title }} - Navigation</title>
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=32">
     <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
             var style = m ? decodeURIComponent(m[1]) : 'burichan';
+            var styleMap = { burichan: 'burichan.css', futaba: 'futaba.css', tomorrow: 'tomorrow.css', headline: 'headline.css' };
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                link.href = baseUrl + cssFile + '?v=29';
+                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=32';
             }
         })();
     </script>
@@ -85,11 +85,11 @@
             }
 
             function applyStyle(styleName) {
-                if (styleName !== 'futaba' && styleName !== 'tomorrow') styleName = 'burichan';
+                var styleMap = { burichan: 'burichan.css', futaba: 'futaba.css', tomorrow: 'tomorrow.css', headline: 'headline.css' };
+                if (!styleMap[styleName]) styleName = 'burichan';
                 var link = document.getElementById('board-style');
                 if (link) {
-                    var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                    link.href = styleBaseUrl + cssFile + '?v=29';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
                 }
             }
 
