@@ -1,5 +1,6 @@
 import os
 from django import forms
+from django.core.validators import MaxLengthValidator
 from PIL import Image
 
 from .models import Post
@@ -189,18 +190,59 @@ class PostForm(forms.ModelForm):
             'subject': forms.TextInput(attrs={'size': '35'}),
         }
 
-    def __init__(self, *args, is_thread: bool = False, user=None, **kwargs):
+    def __init__(self, *args, is_thread: bool = False, user=None, board=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.is_thread = is_thread
         self.user = user
+        self.board = board
         self.is_staff = user.is_authenticated and user.is_staff if user else False
         self.is_admin = user.is_authenticated and user.is_superuser if user else False
-        self.require_captcha = is_captcha_required(is_thread=is_thread)
+
+        if board is not None:
+            self.require_captcha = board.is_captcha_required(is_thread=is_thread)
+            self.max_file_size = board.effective_max_file_size
+            self.max_file_size_display = board.effective_max_file_size_display
+            self.allowed_extensions = set(board.effective_allowed_extensions)
+            self.allow_files = board.allow_files
+            self.require_file_on_op = board.require_file_on_op
+            self.allow_spoilers = board.allow_spoilers
+            self.allow_empty_comment_with_file = board.effective_allow_empty_comment_with_file
+            self.max_body_length = board.effective_max_body_length
+            self.forced_anonymity = board.forced_anonymity
+            self.fields['name'].widget.attrs['placeholder'] = board.effective_default_anonymous_name
+        else:
+            self.require_captcha = is_captcha_required(is_thread=is_thread)
+            self.max_file_size = MAX_FILE_SIZE
+            self.max_file_size_display = f"{MAX_FILE_SIZE // (1024 * 1024)} MB"
+            self.allowed_extensions = {e.lower() for e in ALLOWED_EXTENSIONS}
+            self.allow_files = True
+            self.require_file_on_op = True
+            self.allow_spoilers = True
+            self.allow_empty_comment_with_file = ALLOW_EMPTY_COMMENT_WITH_FILE
+            self.max_body_length = MAX_BODY_LENGTH
+            self.forced_anonymity = False
+
+        self.fields['content'].max_length = self.max_body_length
+        self.fields['content'].widget.attrs['maxlength'] = str(self.max_body_length)
+        self.fields['content'].validators = [
+            v for v in self.fields['content'].validators if not isinstance(v, MaxLengthValidator)
+        ]
+        self.fields['content'].validators.append(MaxLengthValidator(self.max_body_length))
 
         if not self.is_staff:
             self.fields.pop('capcode', None)
         elif not self.is_admin:
             self.fields['capcode'].choices = [('none', 'None'), ('mod', 'Mod')]
+
+    def clean_name(self):
+        if self.forced_anonymity:
+            return ""
+        return self.cleaned_data.get('name', '')
+
+    def clean_spoiler(self):
+        if not self.allow_spoilers:
+            return False
+        return bool(self.cleaned_data.get('spoiler', False))
 
     def clean_capcode(self):
         val = self.cleaned_data.get('capcode') or 'none'
@@ -221,13 +263,15 @@ class PostForm(forms.ModelForm):
         if not f:
             return f
 
-        if f.size > MAX_FILE_SIZE:
-            max_mb = MAX_FILE_SIZE // (1024 * 1024)
-            raise forms.ValidationError(f"File exceeds maximum allowed size of {max_mb} MB.")
+        if not self.allow_files:
+            raise forms.ValidationError("File uploads are disabled on this board.")
+
+        if f.size > self.max_file_size:
+            raise forms.ValidationError(f"File exceeds maximum allowed size of {self.max_file_size_display}.")
 
         ext = os.path.splitext(f.name)[1].lower()
-        if ext not in ALLOWED_EXTENSIONS:
-            raise forms.ValidationError(f"File type '{ext}' is not permitted.")
+        if ext not in self.allowed_extensions:
+            raise forms.ValidationError(f"File type '{ext}' is not permitted on this board.")
 
         # Synchronous verification of image headers and format/extension match
         if ext in ALLOWED_IMAGE_EXTENSIONS:
@@ -261,12 +305,12 @@ class PostForm(forms.ModelForm):
         file_has_error = 'file' in self.errors
 
         if not content and not uploaded_file and not file_has_error:
-            self.add_error('content', 'Please enter a comment or attach a file.')
+            self.add_error('content', 'Please enter a comment or attach a file.' if self.allow_files else 'Please enter a comment.')
 
-        if uploaded_file and not content and not ALLOW_EMPTY_COMMENT_WITH_FILE:
+        if uploaded_file and not content and not self.allow_empty_comment_with_file:
             self.add_error('content', 'A comment is required even when attaching a file.')
 
-        if self.is_thread and not uploaded_file and not file_has_error:
+        if self.is_thread and self.allow_files and self.require_file_on_op and not uploaded_file and not file_has_error:
             self.add_error('file', 'An image or file is required to start a new thread.')
 
         if self.require_captcha:

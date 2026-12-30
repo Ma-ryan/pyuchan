@@ -1,4 +1,5 @@
 import os
+import re
 from datetime import timedelta
 from django import forms
 from django.contrib import admin, messages
@@ -12,7 +13,13 @@ from django.db import transaction
 from django.db.models import F, Q
 from django.db.models.functions import Greatest
 
-from .conf import ALLOWED_IMAGE_EXTENSIONS, DEFAULT_BAN_DURATION_DAYS, MAX_BAN_DURATION_DAYS
+from .conf import (
+    ALLOWED_EXTENSIONS,
+    ALLOWED_IMAGE_EXTENSIONS,
+    DEFAULT_BAN_DURATION_DAYS,
+    MAX_BAN_DURATION_DAYS,
+    MAX_FILE_SIZE,
+)
 from .models import (
     AuditLog,
     Ban,
@@ -111,18 +118,49 @@ class AuditLogAdmin(admin.ModelAdmin):
 
 @admin.register(WordFilter)
 class WordFilterAdmin(admin.ModelAdmin):
-    list_display = ('pattern', 'replacement', 'match_type', 'action', 'reason', 'is_active', 'created_at')
-    list_filter = ('action', 'match_type', 'is_active')
+    list_display = ('scope_label', 'pattern', 'replacement', 'match_type', 'action', 'reason', 'is_active', 'created_at')
+    list_filter = ('board', 'action', 'match_type', 'is_active')
     search_fields = ('pattern', 'replacement', 'reason')
     list_editable = ('replacement', 'action', 'is_active')
+    list_select_related = ('board',)
+
+    def scope_label(self, obj):
+        return f"/{obj.board.uri}/" if obj.board_id else "GLOBAL"
+    scope_label.short_description = "Scope"
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(board_id__in=scoped_ids)
+        return qs
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'board':
+            scoped_ids = get_scoped_board_ids(request.user)
+            if scoped_ids is not None:
+                kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and 'board' in form.base_fields:
+            form.base_fields['board'].required = True
+        return form
 
     def save_model(self, request, obj, form, change):
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and (obj.board_id is None or obj.board_id not in scoped_ids):
+            raise PermissionDenied("Board-scoped moderators can only manage word filters on their assigned boards.")
         super().save_model(request, obj, form, change)
         verb = "Updated" if change else "Created"
+        scope = f"/{obj.board.uri}/" if obj.board_id else "Global"
         log_staff_action(
             staff_user=request.user,
             action='word_filter_create',
-            details=f"{verb} word filter [{obj.match_type}/{obj.action}]: '{obj.pattern}'",
+            board=obj.board,
+            details=f"{verb} {scope} word filter [{obj.match_type}/{obj.action}]: '{obj.pattern}'",
         )
 
 
@@ -439,16 +477,110 @@ class BoardCategoryAdmin(admin.ModelAdmin):
         return super().has_delete_permission(request, obj)
 
 
+class BoardAdminForm(forms.ModelForm):
+    class Meta:
+        model = Board
+        fields = '__all__'
+
+    def clean_allowed_extensions(self):
+        raw = (self.cleaned_data.get('allowed_extensions') or '').strip()
+        if not raw:
+            return ""
+        global_set = {e.lower() for e in ALLOWED_EXTENSIONS}
+        tokens = [t.strip().lower() for t in re.split(r"[\s,;]+", raw) if t.strip()]
+        invalid = []
+        cleaned = []
+        for tok in tokens:
+            ext = tok if tok.startswith(".") else f".{tok}"
+            if ext not in global_set:
+                invalid.append(ext)
+            elif ext not in cleaned:
+                cleaned.append(ext)
+        if invalid:
+            raise ValidationError(
+                f"Unsupported extension(s): {', '.join(invalid)}. Must be a subset of global ALLOWED_EXTENSIONS."
+            )
+        return ", ".join(cleaned)
+
+    def clean_max_file_size_mb(self):
+        val = self.cleaned_data.get('max_file_size_mb')
+        if val is not None:
+            global_mb = max(1, MAX_FILE_SIZE // (1024 * 1024))
+            if val < 1:
+                raise ValidationError("Maximum file size must be at least 1 MB (or leave blank to inherit global).")
+            if val > global_mb:
+                raise ValidationError(f"Cannot exceed the global MAX_FILE_SIZE of {global_mb} MB.")
+        return val
+
+
 @admin.register(Board)
 class BoardAdmin(admin.ModelAdmin):
-    list_display = ('uri', 'title', 'category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages', 'last_post_number')
+    form = BoardAdminForm
+    list_display = ('uri', 'title', 'category', 'display_order', 'is_nsfw', 'forced_anonymity', 'allow_files', 'bump_limit', 'max_pages', 'last_post_number')
     list_display_links = ('uri', 'title')
     list_editable = ('category', 'display_order', 'is_nsfw', 'bump_limit', 'max_pages')
-    list_filter = ('category', 'is_nsfw')
+    list_filter = ('category', 'is_nsfw', 'forced_anonymity', 'allow_files', 'default_style')
     list_select_related = ('category',)
-    search_fields = ('uri', 'title', 'subtitle')
+    search_fields = ('uri', 'title', 'subtitle', 'rules')
     filter_horizontal = ('moderators',)
     ordering = ('uri',)
+    fieldsets = (
+        ("General", {
+            'fields': ('uri', 'title', 'subtitle', 'category', 'display_order', 'is_nsfw', 'default_style'),
+        }),
+        ("Rules & Announcement", {
+            'fields': ('announcement', 'rules'),
+            'description': "Displayed on the board page and at /<uri>/rules/.",
+        }),
+        ("Posting & Identity", {
+            'fields': (
+                'default_anonymous_name',
+                'forced_anonymity',
+                'require_file_on_op',
+                'allow_files',
+                'allow_spoilers',
+                'allow_empty_comment_with_file',
+            ),
+        }),
+        ("Files & Media", {
+            'fields': (
+                'allow_images',
+                'allow_videos',
+                'allow_audio',
+                'allow_archives',
+                'allow_documents',
+                'allowed_extensions',
+                'max_file_size_mb',
+                'max_body_length',
+            ),
+            'classes': ('collapse',),
+        }),
+        ("Thread Limits & Archiving", {
+            'fields': (
+                'bump_limit',
+                'max_pages',
+                'threads_per_page',
+                'max_thread_posts',
+                'enable_archive',
+                'archive_retention_days',
+                'last_post_number',
+            ),
+            'classes': ('collapse',),
+        }),
+        ("Cooldowns & CAPTCHA", {
+            'fields': (
+                'thread_cooldown_seconds',
+                'reply_cooldown_seconds',
+                'captcha_on_thread',
+                'captcha_on_reply',
+            ),
+            'classes': ('collapse',),
+        }),
+        ("Moderation", {
+            'fields': ('moderators',),
+            'classes': ('collapse',),
+        }),
+    )
 
     def get_queryset(self, request):
         qs = super().get_queryset(request)
@@ -456,6 +588,22 @@ class BoardAdmin(admin.ModelAdmin):
         if scoped_ids is not None:
             return qs.filter(id__in=scoped_ids)
         return qs
+
+    def has_add_permission(self, request):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_add_permission(request)
+
+    def has_change_permission(self, request, obj=None):
+        # Board-scoped moderators cannot alter board settings or rules.
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_delete_permission(request, obj)
 
     def get_readonly_fields(self, request, obj=None):
         readonly = list(super().get_readonly_fields(request, obj))

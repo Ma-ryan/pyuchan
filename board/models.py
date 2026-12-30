@@ -1,11 +1,35 @@
 import os
+import re
 from urllib.parse import quote
 from django.db import models
+from django.db.models import Q
 from django.utils import timezone
 from django.conf import settings
 from django.templatetags.static import static
 
-from .conf import ALLOWED_IMAGE_EXTENSIONS, ALLOWED_VIDEO_EXTENSIONS, FILE_ICON_MAP, PLAYABLE_AUDIO_EXTENSIONS
+from .conf import (
+    ALLOW_EMPTY_COMMENT_WITH_FILE,
+    ALLOWED_ARCHIVE_EXTENSIONS,
+    ALLOWED_AUDIO_EXTENSIONS,
+    ALLOWED_DOCUMENT_EXTENSIONS,
+    ALLOWED_EXTENSIONS,
+    ALLOWED_IMAGE_EXTENSIONS,
+    ALLOWED_VIDEO_EXTENSIONS,
+    ARCHIVE_RETENTION_DAYS,
+    CAPTCHA_ON_REPLY,
+    CAPTCHA_ON_THREAD_CREATION,
+    DEFAULT_ANONYMOUS_NAME,
+    ENABLE_ARCHIVE,
+    ENABLE_CAPTCHA,
+    FILE_ICON_MAP,
+    MAX_BODY_LENGTH,
+    MAX_FILE_SIZE,
+    MAX_THREAD_POSTS,
+    PLAYABLE_AUDIO_EXTENSIONS,
+    REPLY_COOLDOWN_SECONDS,
+    THREAD_COOLDOWN_SECONDS,
+    THREADS_PER_PAGE,
+)
 
 
 class AuditLog(models.Model):
@@ -65,7 +89,15 @@ class WordFilter(models.Model):
         ('regex', 'Regular expression'),
     ]
 
-    pattern = models.CharField(max_length=255, unique=True, help_text="Word or regular expression to match.")
+    board = models.ForeignKey(
+        'Board',
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name='word_filters',
+        help_text="Leave blank to apply globally to all boards, or select a board to scope this filter.",
+    )
+    pattern = models.CharField(max_length=255, help_text="Word or regular expression to match.")
     replacement = models.CharField(max_length=255, blank=True, default="", help_text="Replacement string (used when action is 'replace').")
     match_type = models.CharField(max_length=10, choices=MATCH_CHOICES, default='exact')
     action = models.CharField(max_length=10, choices=ACTION_CHOICES, default='replace')
@@ -75,11 +107,24 @@ class WordFilter(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['board', 'pattern'],
+                condition=Q(board__isnull=False),
+                name='unique_wordfilter_board_pattern',
+            ),
+            models.UniqueConstraint(
+                fields=['pattern'],
+                condition=Q(board__isnull=True),
+                name='unique_wordfilter_global_pattern',
+            ),
+        ]
 
     def __str__(self):
+        scope = f"/{self.board.uri}/" if self.board_id else "GLOBAL"
         if self.action == 'replace':
-            return f"[{self.match_type.upper()}] '{self.pattern}' -> '{self.replacement}'"
-        return f"[{self.match_type.upper()}] {self.pattern} ({self.get_action_display()})"
+            return f"[{scope}/{self.match_type.upper()}] '{self.pattern}' -> '{self.replacement}'"
+        return f"[{scope}/{self.match_type.upper()}] {self.pattern} ({self.get_action_display()})"
 
 
 class BannedFile(models.Model):
@@ -147,6 +192,13 @@ class BoardCategory(models.Model):
 
 
 class Board(models.Model):
+    STYLE_CHOICES = [
+        ('', 'Site default (Yotsuba B)'),
+        ('burichan', 'Yotsuba B'),
+        ('futaba', 'Yotsuba'),
+        ('tomorrow', 'Tomorrow (Dark)'),
+    ]
+
     uri = models.SlugField(max_length=8, unique=True)
     title = models.CharField(max_length=64)
     subtitle = models.CharField(max_length=128, blank=True)
@@ -166,9 +218,140 @@ class Board(models.Model):
         default=False,
         help_text="Mark board as Not Safe For Work (hidden when Worksafe Only filter is active).",
     )
+    default_style = models.CharField(
+        max_length=16,
+        blank=True,
+        default="",
+        choices=STYLE_CHOICES,
+        help_text="Default theme for visitors who have not explicitly selected a style cookie.",
+    )
+
+    # Rules & Announcements
+    announcement = models.TextField(
+        blank=True,
+        default="",
+        help_text="Optional short pinned notice displayed above the posting form. Supports paragraphs, **bold**, *italic*, and [Label](url) links.",
+    )
+    rules = models.TextField(
+        blank=True,
+        default="",
+        help_text="Board-specific rules displayed in a collapsible block beneath the posting form and at /<uri>/rules/. Supports paragraphs, **bold**, *italic*, and [Label](url) links.",
+    )
+
+    # Posting & Identity
+    default_anonymous_name = models.CharField(
+        max_length=64,
+        blank=True,
+        default="",
+        help_text="Fallback name for anonymous posters on this board (blank inherits global default).",
+    )
+    forced_anonymity = models.BooleanField(
+        default=False,
+        help_text="Hide the Name field and ignore submitted names/tripcodes on this board (staff capcodes still work).",
+    )
+    require_file_on_op = models.BooleanField(
+        default=True,
+        help_text="Require a file upload when starting a new thread (uncheck to allow text-only OPs).",
+    )
+    allow_files = models.BooleanField(
+        default=True,
+        help_text="Allow file uploads on this board (uncheck for a text-only board).",
+    )
+    allow_spoilers = models.BooleanField(
+        default=True,
+        help_text="Allow posters to mark uploaded images as spoilers.",
+    )
+    allow_empty_comment_with_file = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Allow posting a file without comment text (Unknown = inherit global default).",
+    )
+
+    # Files & Media
+    allow_images = models.BooleanField(default=True, help_text="Permit image uploads (JPEG, PNG, GIF, WebP, JXL).")
+    allow_videos = models.BooleanField(default=True, help_text="Permit video uploads (WebM, MP4).")
+    allow_audio = models.BooleanField(default=True, help_text="Permit audio / tracker uploads.")
+    allow_archives = models.BooleanField(default=True, help_text="Permit archive uploads (ZIP, RAR, 7z, etc.).")
+    allow_documents = models.BooleanField(default=True, help_text="Permit document uploads (PDF, TXT, torrent).")
+    allowed_extensions = models.CharField(
+        max_length=255,
+        blank=True,
+        default="",
+        help_text="Optional comma-separated extension list (e.g. '.jpg, .png, .gif, .webm'). Intersected with global allowed extensions; overrides category checkboxes when set.",
+    )
+    max_file_size_mb = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Per-board max upload size in MB (capped at global MAX_FILE_SIZE; blank inherits global).",
+    )
+    max_body_length = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Per-board maximum comment length in characters (blank inherits global MAX_BODY_LENGTH).",
+    )
+
+    # Limits, Pagination, Archiving, Cooldowns & CAPTCHA
     last_post_number = models.PositiveIntegerField(default=0)
-    bump_limit = models.PositiveSmallIntegerField(default=300)
-    max_pages = models.PositiveSmallIntegerField(default=10)
+    bump_limit = models.PositiveSmallIntegerField(
+        default=300,
+        help_text="Posts before a thread stops bumping / autosages (0 = no bump limit).",
+    )
+    max_pages = models.PositiveSmallIntegerField(
+        default=10,
+        help_text="Maximum index pages before old threads are archived or pruned (0 = unlimited / immortal threads, never pruned).",
+    )
+    threads_per_page = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Threads per index page (blank inherits global THREADS_PER_PAGE).",
+    )
+    max_thread_posts = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Maximum total posts per thread before replies close (blank inherits global MAX_THREAD_POSTS).",
+    )
+    enable_archive = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Soft-archive pruned threads instead of deleting immediately (Unknown = inherit global).",
+    )
+    archive_retention_days = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Days archived threads are retained before deletion (blank inherits global ARCHIVE_RETENTION_DAYS).",
+    )
+    thread_cooldown_seconds = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Seconds between new threads per IP on this board (blank inherits global).",
+    )
+    reply_cooldown_seconds = models.PositiveIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Seconds between replies per IP on this board (blank inherits global).",
+    )
+    captcha_on_thread = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Require CAPTCHA when creating a new thread (Unknown = inherit global).",
+    )
+    captcha_on_reply = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Require CAPTCHA when replying to a thread (Unknown = inherit global).",
+    )
+
     moderators = models.ManyToManyField(
         settings.AUTH_USER_MODEL,
         blank=True,
@@ -177,8 +360,148 @@ class Board(models.Model):
     )
 
     @property
-    def effective_is_nsfw(self):
+    def effective_is_nsfw(self) -> bool:
         return self.is_nsfw or bool(self.category and self.category.is_nsfw)
+
+    @property
+    def effective_default_style(self) -> str:
+        return self.default_style if self.default_style in ('burichan', 'futaba', 'tomorrow') else 'burichan'
+
+    @property
+    def effective_default_anonymous_name(self) -> str:
+        return (self.default_anonymous_name or "").strip() or DEFAULT_ANONYMOUS_NAME
+
+    @property
+    def effective_allow_empty_comment_with_file(self) -> bool:
+        if self.allow_empty_comment_with_file is not None:
+            return bool(self.allow_empty_comment_with_file)
+        return bool(ALLOW_EMPTY_COMMENT_WITH_FILE)
+
+    @property
+    def effective_allowed_extensions(self) -> list[str]:
+        if not self.allow_files:
+            return []
+        global_allowed = [ext.lower() for ext in ALLOWED_EXTENSIONS]
+        global_set = set(global_allowed)
+
+        raw_override = (self.allowed_extensions or "").strip()
+        if raw_override:
+            tokens = [t.strip().lower() for t in re.split(r"[\s,;]+", raw_override) if t.strip()]
+            out = []
+            seen = set()
+            for tok in tokens:
+                ext = tok if tok.startswith(".") else f".{tok}"
+                if ext in global_set and ext not in seen:
+                    seen.add(ext)
+                    out.append(ext)
+            return out
+
+        exts = []
+        if self.allow_images:
+            exts.extend(ALLOWED_IMAGE_EXTENSIONS)
+        if self.allow_videos:
+            exts.extend(ALLOWED_VIDEO_EXTENSIONS)
+        if self.allow_audio:
+            exts.extend(ALLOWED_AUDIO_EXTENSIONS)
+        if self.allow_archives:
+            exts.extend(ALLOWED_ARCHIVE_EXTENSIONS)
+        if self.allow_documents:
+            exts.extend(ALLOWED_DOCUMENT_EXTENSIONS)
+        # Preserve order and deduplicate within global_set
+        seen = set()
+        result = []
+        for ext in exts:
+            low = ext.lower()
+            if low in global_set and low not in seen:
+                seen.add(low)
+                result.append(low)
+        return result
+
+    @property
+    def effective_file_summary(self) -> str:
+        if not self.allow_files:
+            return "File uploads are disabled on this board."
+        raw_override = (self.allowed_extensions or "").strip()
+        exts = self.effective_allowed_extensions
+        if not exts:
+            return "No file types are currently enabled on this board."
+        if raw_override:
+            return ", ".join(e.lstrip(".").upper() for e in exts)
+        parts = []
+        if self.allow_images:
+            parts.append("Images (" + ", ".join(e.lstrip(".").upper() for e in ALLOWED_IMAGE_EXTENSIONS) + ")")
+        if self.allow_videos:
+            parts.append("Videos (" + ", ".join(e.lstrip(".").upper() for e in ALLOWED_VIDEO_EXTENSIONS) + ")")
+        if self.allow_audio:
+            parts.append("Audio")
+        if self.allow_archives:
+            parts.append("Archives")
+        if self.allow_documents:
+            parts.append("Documents (" + ", ".join(e.lstrip(".").upper() for e in ALLOWED_DOCUMENT_EXTENSIONS) + ")")
+        return ", ".join(parts)
+
+    @property
+    def effective_max_file_size(self) -> int:
+        if self.max_file_size_mb is not None and self.max_file_size_mb > 0:
+            return min(int(self.max_file_size_mb) * 1024 * 1024, MAX_FILE_SIZE)
+        return MAX_FILE_SIZE
+
+    @property
+    def effective_max_file_size_display(self) -> str:
+        size_bytes = self.effective_max_file_size
+        mb = size_bytes / (1024 * 1024)
+        if mb.is_integer():
+            return f"{int(mb)} MB"
+        return f"{mb:.1f} MB"
+
+    @property
+    def effective_max_body_length(self) -> int:
+        if self.max_body_length is not None and self.max_body_length > 0:
+            return min(int(self.max_body_length), 50000)
+        return MAX_BODY_LENGTH
+
+    @property
+    def effective_threads_per_page(self) -> int:
+        if self.threads_per_page is not None and self.threads_per_page > 0:
+            return min(int(self.threads_per_page), 100)
+        return THREADS_PER_PAGE
+
+    @property
+    def effective_max_thread_posts(self) -> int:
+        if self.max_thread_posts is not None and self.max_thread_posts > 0:
+            return min(int(self.max_thread_posts), 10000)
+        return MAX_THREAD_POSTS
+
+    @property
+    def effective_enable_archive(self) -> bool:
+        if self.enable_archive is not None:
+            return bool(self.enable_archive)
+        return bool(ENABLE_ARCHIVE)
+
+    @property
+    def effective_archive_retention_days(self) -> int:
+        if self.archive_retention_days is not None and self.archive_retention_days > 0:
+            return int(self.archive_retention_days)
+        return ARCHIVE_RETENTION_DAYS
+
+    @property
+    def effective_thread_cooldown_seconds(self) -> int:
+        if self.thread_cooldown_seconds is not None:
+            return int(self.thread_cooldown_seconds)
+        return THREAD_COOLDOWN_SECONDS
+
+    @property
+    def effective_reply_cooldown_seconds(self) -> int:
+        if self.reply_cooldown_seconds is not None:
+            return int(self.reply_cooldown_seconds)
+        return REPLY_COOLDOWN_SECONDS
+
+    def is_captcha_required(self, is_thread: bool = False) -> bool:
+        if not ENABLE_CAPTCHA:
+            return False
+        if is_thread:
+            return bool(self.captcha_on_thread) if self.captcha_on_thread is not None else bool(CAPTCHA_ON_THREAD_CREATION)
+        return bool(self.captcha_on_reply) if self.captcha_on_reply is not None else bool(CAPTCHA_ON_REPLY)
 
     def __str__(self):
         return f"/{self.uri}/ - {self.title}"

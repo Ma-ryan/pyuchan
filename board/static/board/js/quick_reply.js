@@ -16,6 +16,12 @@ document.addEventListener('DOMContentLoaded', () => {
         if (qrBox) return qrBox;
 
         const isThreadView = !!document.getElementById('thread-replies');
+        const postBox = document.getElementById('post-box');
+        const forcedAnon = postBox ? postBox.getAttribute('data-forced-anon') === '1' : false;
+        const allowFiles = postBox ? postBox.getAttribute('data-allow-files') !== '0' : true;
+        const allowSpoilers = postBox ? postBox.getAttribute('data-allow-spoilers') !== '0' : true;
+        const anonName = (postBox && postBox.getAttribute('data-anon-name')) || 'Name';
+        const maxBody = parseInt((postBox && postBox.getAttribute('data-max-body')) || '', 10);
 
         const box = document.createElement('div');
         box.id = 'qr-box';
@@ -28,7 +34,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <div id="qr-body">
                 <form method="post" action="" enctype="multipart/form-data">
                     <input type="hidden" name="csrfmiddlewaretoken" value="">
-                    <input type="text" name="name" placeholder="Name">
+                    ${forcedAnon ? '' : '<input type="text" name="name" placeholder="Name">'}
                     <input type="text" name="email" placeholder="Email">
                     <input type="text" name="subject" placeholder="Subject">
                     <input type="text" name="url" tabindex="-1" autocomplete="off" style="display:none;" aria-hidden="true">
@@ -40,12 +46,13 @@ document.addEventListener('DOMContentLoaded', () => {
                         <img src="" class="captcha-img" alt="CAPTCHA" style="vertical-align: middle; height: 32px; width: auto; cursor: pointer; border: 1px solid #aaa;" onclick="refreshCaptcha()">
                     </div>
 
+                    ${allowFiles ? `
                     <div class="qr-file-row">
                         <input type="file" name="file">
-                        <label style="font-size: 8pt; margin-left: 2px; user-select: none;">
+                        ${allowSpoilers ? `<label style="font-size: 8pt; margin-left: 2px; user-select: none;">
                             <input type="checkbox" name="spoiler"> Spoiler
-                        </label>
-                    </div>
+                        </label>` : ''}
+                    </div>` : ''}
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 4px;">
                         <input type="password" name="password" placeholder="Password" style="width: 130px; margin-bottom: 0;">
                         <input type="submit" value="${isThreadView ? 'Reply' : 'New Thread'}" style="margin-bottom: 0;">
@@ -54,6 +61,11 @@ document.addEventListener('DOMContentLoaded', () => {
                 </form>
             </div>
         `;
+
+        const qrNameInput = box.querySelector('input[name="name"]');
+        if (qrNameInput) qrNameInput.placeholder = anonName;
+        const qrTextarea = box.querySelector('textarea[name="content"]');
+        if (qrTextarea && maxBody > 0) qrTextarea.maxLength = maxBody;
 
         const qrForm = box.querySelector('#qr-body form');
         const statusEl = box.querySelector('#qr-status');

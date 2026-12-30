@@ -128,7 +128,8 @@ hr {
 /* Posting Form */
 .post-form-container {
     display: flex;
-    justify-content: center;
+    flex-direction: column;
+    align-items: center;
     margin-bottom: 12px;
 }
 
@@ -994,4 +995,128 @@ details.inline-media:not([open]) .video-loop-label {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+}
+
+/* --- Board Announcement, Rules Blotter & Dedicated Rules Page --- */
+.board-announcement {
+    max-width: 560px;
+    margin: 6px auto 10px auto;
+    padding: 6px 12px;
+    background: var(--reply-bg);
+    border: 1px solid var(--reply-border);
+    text-align: center;
+    font-size: 9pt;
+    line-height: 1.4;
+}
+
+.board-announcement p {
+    margin: 0 0 4px 0;
+}
+
+.board-announcement p:last-child {
+    margin-bottom: 0;
+}
+
+.board-rules-blotter {
+    max-width: 500px;
+    margin: 8px auto 0 auto;
+    text-align: left;
+    font-size: 8pt;
+    color: var(--file-info-color);
+}
+
+.board-rules-blotter ul {
+    margin: 0;
+    padding-left: 18px;
+    line-height: 1.45;
+}
+
+.board-rules-details {
+    margin-top: 6px;
+    border: 1px solid var(--reply-border);
+    background: var(--reply-bg);
+    padding: 4px 8px;
+    color: var(--text-color);
+}
+
+.board-rules-details summary {
+    cursor: pointer;
+    font-weight: bold;
+    font-size: 8.5pt;
+    color: var(--text-color);
+}
+
+.board-rules-body {
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--reply-border);
+    font-size: 8.5pt;
+    line-height: 1.45;
+}
+
+.board-rules-body p {
+    margin: 0 0 6px 0;
+}
+
+.board-rules-body p:last-child {
+    margin-bottom: 0;
+}
+
+.board-rules-page {
+    max-width: 720px;
+    margin: 14px auto;
+}
+
+.board-rules-card {
+    border: 1px solid var(--reply-border);
+    background: var(--reply-bg);
+    margin-bottom: 14px;
+}
+
+.board-rules-card-header {
+    background: var(--form-th-bg);
+    color: var(--text-color);
+    font-weight: bold;
+    font-size: 9.5pt;
+    padding: 4px 10px;
+    border-bottom: 1px solid var(--reply-border);
+}
+
+.board-rules-card-body {
+    padding: 10px 12px;
+    font-size: 9.5pt;
+    line-height: 1.5;
+}
+
+.board-rules-card-body p {
+    margin: 0 0 8px 0;
+}
+
+.board-rules-card-body p:last-child {
+    margin-bottom: 0;
+}
+
+.board-limits-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9pt;
+}
+
+.board-limits-table th,
+.board-limits-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--reply-border);
+    text-align: left;
+    vertical-align: top;
+}
+
+.board-limits-table th {
+    width: 170px;
+    font-weight: bold;
+    white-space: nowrap;
+}
+
+.board-limits-table tr:last-child th,
+.board-limits-table tr:last-child td {
+    border-bottom: none;
 }

@@ -326,10 +326,16 @@ def check_ip_banned(ip_hash: str, board_id: int, subnet_hash: str = ""):
             raise BannedException(ban)
 
 
-def check_spam_cooldowns(ip_address: str, is_thread: bool = False):
+def check_spam_cooldowns(ip_address: str, is_thread: bool = False, cooldown_seconds: int | None = None):
     ip_h = hash_ip(ip_address)
     now = timezone.now()
-    cooldown = THREAD_COOLDOWN_SECONDS if is_thread else REPLY_COOLDOWN_SECONDS
+    if cooldown_seconds is not None:
+        cooldown = int(cooldown_seconds)
+    else:
+        cooldown = THREAD_COOLDOWN_SECONDS if is_thread else REPLY_COOLDOWN_SECONDS
+
+    if cooldown <= 0:
+        return
 
     last_post = Post.objects.filter(ip_hash=ip_h).order_by('-created_at').first()
     if last_post:
@@ -357,7 +363,13 @@ def check_duplicate_content(ip_address: str, content: str):
 
 
 def apply_word_filters(name: str, subject: str, content: str, ip: str = "", board_id: int | None = None) -> tuple[str, str, str]:
-    active_filters = list(WordFilter.objects.filter(is_active=True))
+    wf_qs = WordFilter.objects.filter(is_active=True)
+    if board_id is not None:
+        wf_qs = wf_qs.filter(Q(board_id__isnull=True) | Q(board_id=board_id))
+    else:
+        wf_qs = wf_qs.filter(board_id__isnull=True)
+
+    active_filters = list(wf_qs)
     if not active_filters:
         return name, subject, content
 
@@ -381,16 +393,19 @@ def apply_word_filters(name: str, subject: str, content: str, ip: str = "", boar
                 if wf.action == 'ban' and ip:
                     ip_h = hash_ip(ip)
                     now = timezone.now()
-                    has_active_global_ban = Ban.objects.filter(
-                        ip_hash=ip_h,
-                        board__isnull=True,
-                    ).filter(
+                    target_board_id = wf.board_id
+                    ban_qs = Ban.objects.filter(ip_hash=ip_h, is_range_ban=False)
+                    if target_board_id is None:
+                        ban_qs = ban_qs.filter(board__isnull=True)
+                    else:
+                        ban_qs = ban_qs.filter(board_id=target_board_id)
+                    has_active_ban = ban_qs.filter(
                         Q(expires_at__isnull=True) | Q(expires_at__gt=now)
                     ).exists()
-                    if not has_active_global_ban:
+                    if not has_active_ban:
                         Ban.objects.create(
                             ip_hash=ip_h,
-                            board=None,
+                            board_id=target_board_id,
                             reason=f"Automated ban: {wf.reason}",
                             expires_at=now + timedelta(days=3),
                         )
@@ -610,15 +625,20 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
         raise ValidationError("The uploaded file is not a valid or supported image.")
 
 
-def prepare_raw_upload(uploaded_file):
-    ext = os.path.splitext(uploaded_file.name)[1].lower()
+def prepare_raw_upload(uploaded_file, board: Board | None = None):
+    if board is not None and not board.allow_files:
+        raise ValidationError("File uploads are disabled on this board.")
 
-    if ext not in ALLOWED_EXTENSIONS:
+    ext = os.path.splitext(uploaded_file.name)[1].lower()
+    allowed_exts = set(board.effective_allowed_extensions) if board is not None else {e.lower() for e in ALLOWED_EXTENSIONS}
+    max_file_size = board.effective_max_file_size if board is not None else MAX_FILE_SIZE
+    max_display = board.effective_max_file_size_display if board is not None else f"{MAX_FILE_SIZE // (1024 * 1024)} MB"
+
+    if ext not in allowed_exts:
         raise ValidationError(f"File type '{ext}' is not permitted.")
 
-    if uploaded_file.size > MAX_FILE_SIZE:
-        max_mb = MAX_FILE_SIZE // (1024 * 1024)
-        raise ValidationError(f"File exceeds maximum allowed size of {max_mb} MB.")
+    if uploaded_file.size > max_file_size:
+        raise ValidationError(f"File exceeds maximum allowed size of {max_display}.")
 
     raw_data = uploaded_file.read()
     uploaded_file.seek(0)
@@ -648,7 +668,7 @@ def prune_old_threads(board: Board) -> None:
     if board.max_pages <= 0:
         return
 
-    max_threads = board.max_pages * THREADS_PER_PAGE
+    max_threads = board.max_pages * board.effective_threads_per_page
 
     active_thread_ids = list(
         Thread.objects.filter(board=board, is_archived=False)
@@ -661,7 +681,7 @@ def prune_old_threads(board: Board) -> None:
         .exclude(id__in=active_thread_ids)
     )
 
-    if ENABLE_ARCHIVE:
+    if board.effective_enable_archive:
         now = timezone.now()
         overflow_threads.update(is_archived=True, archived_at=now)
     else:
@@ -673,16 +693,21 @@ def prune_old_threads(board: Board) -> None:
 
 
 def purge_expired_archived_threads():
-    if not ENABLE_ARCHIVE:
-        return
-
-    cutoff = timezone.now() - timedelta(days=ARCHIVE_RETENTION_DAYS)
-    with transaction.atomic():
-        expired_threads = Thread.objects.filter(is_archived=True, archived_at__lte=cutoff)
-        expired_posts = list(Post.objects.filter(thread__in=expired_threads))
-        for p in expired_posts:
-            delete_post_media(p)
-        expired_threads.delete()
+    now = timezone.now()
+    for board in Board.objects.all():
+        if not board.effective_enable_archive:
+            continue
+        cutoff = now - timedelta(days=board.effective_archive_retention_days)
+        with transaction.atomic():
+            expired_threads = Thread.objects.filter(
+                board=board,
+                is_archived=True,
+                archived_at__lte=cutoff,
+            )
+            expired_posts = list(Post.objects.filter(thread__in=expired_threads))
+            for p in expired_posts:
+                delete_post_media(p)
+            expired_threads.delete()
 
 
 # --- Master Post Creation ---
@@ -704,29 +729,39 @@ def create_post(
     if ip:
         check_ip_reputation(ip)
 
+    board_cfg = Board.objects.get(id=board_id)
     is_thread = (thread_id is None)
     ip_h = hash_ip(ip) if ip else ""
     subnet_h = hash_ip_subnet(ip) if ip else ""
+    cooldown = (
+        board_cfg.effective_thread_cooldown_seconds
+        if is_thread
+        else board_cfg.effective_reply_cooldown_seconds
+    )
 
     # Serialize concurrent submissions from the same IP across boards
     sec_cache = _get_security_cache()
     lock_key = f"post_mutex:{ip_h}" if ip_h else None
     acquired_lock = False
     if lock_key:
-        cooldown = THREAD_COOLDOWN_SECONDS if is_thread else REPLY_COOLDOWN_SECONDS
         if not sec_cache.add(lock_key, 1, timeout=15):
-            raise CooldownException(remaining_seconds=cooldown, is_thread=is_thread)
+            raise CooldownException(remaining_seconds=max(1, cooldown), is_thread=is_thread)
         acquired_lock = True
 
     try:
         if ip_h:
             check_ip_banned(ip_h, board_id, subnet_hash=subnet_h)
-            check_spam_cooldowns(ip, is_thread=is_thread)
+            check_spam_cooldowns(ip, is_thread=is_thread, cooldown_seconds=cooldown)
             check_duplicate_content(ip, content)
 
-        # Parse tripcodes BEFORE word filtering so secrets are never inspected or altered
-        raw_name = (name or "").strip()
-        clean_name, tripcode = parse_name_field(raw_name)
+        # Enforce forced anonymity before parsing tripcodes; otherwise parse tripcodes
+        # BEFORE word filtering so secrets are never inspected or altered.
+        if board_cfg.forced_anonymity:
+            clean_name = ""
+            tripcode = ""
+        else:
+            raw_name = (name or "").strip()
+            clean_name, tripcode = parse_name_field(raw_name)
 
         clean_name, subject, content = apply_word_filters(
             name=clean_name,
@@ -739,14 +774,19 @@ def create_post(
         # Re-enforce length and non-empty invariants after word filter replacements
         clean_name = (clean_name or "").strip()[:MAX_NAME_LENGTH]
         subject = (subject or "").strip()[:100]
-        content = (content or "")[:MAX_BODY_LENGTH]
+        content = (content or "")[:board_cfg.effective_max_body_length]
 
-        if not clean_name and not tripcode:
-            clean_name = DEFAULT_ANONYMOUS_NAME
+        if board_cfg.forced_anonymity or (not clean_name and not tripcode):
+            clean_name = board_cfg.effective_default_anonymous_name
+            if board_cfg.forced_anonymity:
+                tripcode = ""
+
+        if file and not board_cfg.allow_files:
+            raise ValidationError("File uploads are disabled on this board.")
 
         if not content.strip() and not file:
             raise WordBlockedException("Post rejected: Comment is empty after filtering.")
-        if file and not content.strip() and not ALLOW_EMPTY_COMMENT_WITH_FILE:
+        if file and not content.strip() and not board_cfg.effective_allow_empty_comment_with_file:
             raise WordBlockedException("Post rejected: Comment is empty after filtering.")
 
         clean_email = (email or "").strip().lower()
@@ -758,7 +798,7 @@ def create_post(
         file_size = 0
 
         if file:
-            clean_image, original_filename, file_hash, file_size = prepare_raw_upload(file)
+            clean_image, original_filename, file_hash, file_size = prepare_raw_upload(file, board=board_cfg)
             check_banned_file_hash(file_hash)
             if ip:
                 check_duplicate_file_hash(ip, file_hash)
@@ -769,7 +809,7 @@ def create_post(
             # Re-verify anti-spam checks under DB lock to prevent TOCTOU races
             if ip_h:
                 check_ip_banned(ip_h, board_id, subnet_hash=subnet_h)
-                check_spam_cooldowns(ip, is_thread=is_thread)
+                check_spam_cooldowns(ip, is_thread=is_thread, cooldown_seconds=cooldown)
                 check_duplicate_content(ip, content)
                 if file_hash:
                     check_duplicate_file_hash(ip, file_hash)
@@ -791,8 +831,9 @@ def create_post(
                     raise ThreadArchivedException()
                 if thread.is_locked and not is_staff:
                     raise ThreadLockedException()
-                if thread.post_count >= MAX_THREAD_POSTS:
-                    raise ThreadFullException(MAX_THREAD_POSTS)
+                max_posts = board.effective_max_thread_posts
+                if thread.post_count >= max_posts:
+                    raise ThreadFullException(max_posts)
 
                 board.last_post_number += 1
                 board.save(update_fields=["last_post_number"])
@@ -824,7 +865,7 @@ def create_post(
                 file_size=file_size,
                 image_width=None,
                 image_height=None,
-                is_spoiler=bool(is_spoiler and file),
+                is_spoiler=bool(is_spoiler and file and board.allow_spoilers),
                 capcode=capcode if capcode in ('mod', 'admin') else 'none',
             )
 

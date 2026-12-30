@@ -94,18 +94,28 @@ def _serialize_post(
 
 @require_GET
 def api_boards(request):
-    boards = Board.objects.all().order_by("uri")
+    boards = Board.objects.select_related("category").all().order_by("uri")
     payload = {
         "boards": [
             {
                 "board": b.uri,
                 "title": b.title,
                 "meta_description": b.subtitle,
+                "ws_board": 0 if b.effective_is_nsfw else 1,
                 "bump_limit": b.bump_limit,
                 "pages": b.max_pages,
-                "per_page": THREADS_PER_PAGE,
-                "max_filesize": MAX_FILE_SIZE,
-                "max_comment_chars": MAX_BODY_LENGTH,
+                "per_page": b.effective_threads_per_page,
+                "max_filesize": b.effective_max_file_size,
+                "max_comment_chars": b.effective_max_body_length,
+                "forced_anon": 1 if b.forced_anonymity else 0,
+                "text_only": 0 if b.allow_files else 1,
+                "require_file_on_op": 1 if (b.allow_files and b.require_file_on_op) else 0,
+                "spoilers": 1 if b.allow_spoilers else 0,
+                "archive": 1 if b.effective_enable_archive else 0,
+                "cooldowns": {
+                    "threads": b.effective_thread_cooldown_seconds,
+                    "replies": b.effective_reply_cooldown_seconds,
+                },
             }
             for b in boards
         ]
@@ -116,6 +126,7 @@ def api_boards(request):
 @require_GET
 def api_catalog(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    per_page = board.effective_threads_per_page
     threads = list(
         Thread.objects.filter(board=board, is_archived=False)
         .select_related("board")
@@ -129,7 +140,7 @@ def api_catalog(request, uri):
     )
 
     if board.max_pages > 0:
-        threads = threads[: board.max_pages * THREADS_PER_PAGE]
+        threads = threads[: board.max_pages * per_page]
 
     thread_ids = [t.id for t in threads]
     op_map = {
@@ -141,10 +152,10 @@ def api_catalog(request, uri):
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts_to_parse, uri)
 
     pages = []
-    for idx in range(0, len(threads), THREADS_PER_PAGE):
-        page_num = (idx // THREADS_PER_PAGE) + 1
+    for idx in range(0, len(threads), per_page):
+        page_num = (idx // per_page) + 1
         page_threads = []
-        for t in threads[idx : idx + THREADS_PER_PAGE]:
+        for t in threads[idx : idx + per_page]:
             op = op_map.get(t.id)
             if not op:
                 continue
@@ -174,12 +185,13 @@ def api_catalog(request, uri):
 @require_GET
 def api_threads(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    per_page = board.effective_threads_per_page
     threads = list(
         Thread.objects.filter(board=board, is_archived=False)
         .order_by("-is_sticky", "-last_bumped")
     )
     if board.max_pages > 0:
-        threads = threads[: board.max_pages * THREADS_PER_PAGE]
+        threads = threads[: board.max_pages * per_page]
 
     thread_ids = [t.id for t in threads]
     op_nums = dict(
@@ -187,10 +199,10 @@ def api_threads(request, uri):
     ) if thread_ids else {}
 
     pages = []
-    for idx in range(0, len(threads), THREADS_PER_PAGE):
-        page_num = (idx // THREADS_PER_PAGE) + 1
+    for idx in range(0, len(threads), per_page):
+        page_num = (idx // per_page) + 1
         page_items = []
-        for t in threads[idx : idx + THREADS_PER_PAGE]:
+        for t in threads[idx : idx + per_page]:
             op_num = op_nums.get(t.id)
             if op_num is None:
                 continue
@@ -224,7 +236,7 @@ def api_page(request, uri, page):
         )
         .order_by("-is_sticky", "-last_bumped")
     )
-    paginator = Paginator(qs, THREADS_PER_PAGE)
+    paginator = Paginator(qs, board.effective_threads_per_page)
     try:
         page_obj = paginator.page(page)
     except EmptyPage:

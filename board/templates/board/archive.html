@@ -6,7 +6,11 @@
 {% block content %}
 <div class="board-header">
     <div class="board-title">/{{ board.uri }}/ - Archive</div>
-    <div class="board-subtitle">Threads are kept in the archive for {{ ARCHIVE_RETENTION_DAYS|default:"3" }} days before deletion.</div>
+    {% if archive_enabled %}
+        <div class="board-subtitle">Threads are kept in the archive for {{ ARCHIVE_RETENTION_DAYS|default:"3" }} days before deletion.</div>
+    {% else %}
+        <div class="board-subtitle">Archiving is currently disabled on this board.</div>
+    {% endif %}
 </div>
 
 <hr>
@@ -15,6 +19,7 @@
     [<a href="{% url 'board:index' board.uri %}">Return</a>]
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:search' board.uri %}">Search</a>]
+    [<a href="{% url 'board:rules' board.uri %}">Rules</a>]
 </div>
 
 <hr>

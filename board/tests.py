@@ -9,6 +9,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import Permission
 from django.contrib.contenttypes.models import ContentType
 from django.core.cache import cache, caches
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
 from django.core.management.base import CommandError
@@ -21,11 +22,14 @@ from PIL import Image
 from board.admin import (
     BanAdmin,
     BanAppealAdmin,
+    BoardAdmin,
+    BoardAdminForm,
     BoardCategoryAdmin,
     HomepageConfigAdmin,
     PostAdmin,
     ReportAdmin,
     ThreadAdmin,
+    WordFilterAdmin,
     move_thread_admin_action,
 )
 from board.captcha import generate_captcha_challenge
@@ -49,6 +53,7 @@ from board.models import (
 from board.parser import parse_post_content
 from board.services import (
     BannedException,
+    CooldownException,
     ThreadArchivedException,
     ThreadLockedException,
     WordBlockedException,
@@ -57,6 +62,8 @@ from board.services import (
     hash_ip,
     hash_ip_subnet,
     prepare_raw_upload,
+    prune_old_threads,
+    purge_expired_archived_threads,
 )
 from board.tasks import get_video_metadata, process_post_media_task
 from board.views import get_client_ip
@@ -1571,3 +1578,235 @@ class PyuchanSecurityAndBugTests(TestCase):
         self.assertLess(body.index("Japanese Culture"), body.index(">\n                            Video Games"))
         # Within Video Games segment, display_order=1 (Retro Games) precedes display_order=2 (Video Games)
         self.assertLess(body.index("Retro Games"), body.index('title="/v/ - Video Games"'))
+
+    # --- 17. Per-Board Settings, Rules, Forced Anon, Media Overrides & Board WordFilters ---
+
+    def test_per_board_rules_announcement_default_style_and_api(self):
+        self.board_a.announcement = "Welcome to **Anime**! <script>alert(1)</script>"
+        self.board_a.rules = "1. Be civil.\n\n2. See [Ban Log](/bans/)."
+        self.board_a.default_style = "futaba"
+        self.board_a.default_anonymous_name = "Anonycat"
+        self.board_a.max_file_size_mb = 2
+        self.board_a.max_body_length = 500
+        self.board_a.threads_per_page = 5
+        self.board_a.captcha_on_reply = True
+        self.board_a.is_nsfw = True
+        self.board_a.save()
+
+        # Index renders announcement, collapsible under-form rules, futaba default stylesheet, and [Rules] link
+        r_idx = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertContains(r_idx, "futaba.css")
+        self.assertContains(r_idx, "<strong>Anime</strong>")
+        self.assertNotContains(r_idx, "<script>alert(1)</script>")
+        self.assertContains(r_idx, "board-rules-details")
+        self.assertContains(r_idx, "1. Be civil.")
+        self.assertContains(r_idx, '<a href="/bans/">Ban Log</a>')
+        self.assertContains(r_idx, "2 MB")
+        self.assertContains(r_idx, reverse("board:rules", args=[self.board_a.uri]))
+
+        # Dedicated /a/rules/ page shows rules and effective board settings
+        r_rules = self.client.get(reverse("board:rules", args=[self.board_a.uri]))
+        self.assertEqual(r_rules.status_code, 200)
+        self.assertContains(r_rules, "/a/ - Rules -")
+        self.assertContains(r_rules, "1. Be civil.")
+        self.assertContains(r_rules, "Anonycat")
+        self.assertContains(r_rules, "500")
+        self.assertContains(r_rules, "2 MB")
+
+        # /boards.json reflects per-board effective limits
+        boards_json = {b["board"]: b for b in self.client.get(reverse("board:api_boards")).json()["boards"]}
+        a_meta = boards_json["a"]
+        self.assertEqual(a_meta["max_filesize"], 2 * 1024 * 1024)
+        self.assertEqual(a_meta["max_comment_chars"], 500)
+        self.assertEqual(a_meta["per_page"], 5)
+        self.assertEqual(a_meta["ws_board"], 0)
+
+    def test_per_board_forced_anon_text_only_file_types_spoilers_and_captcha(self):
+        # Forced anonymity + custom anonymous name + text-only board
+        self.board_a.forced_anonymity = True
+        self.board_a.default_anonymous_name = "Chef"
+        self.board_a.allow_files = False
+        self.board_a.captcha_on_thread = False
+        self.board_a.save()
+
+        r_idx = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertContains(r_idx, 'data-forced-anon="1"')
+        self.assertContains(r_idx, 'data-allow-files="0"')
+        self.assertNotContains(r_idx, "<th>Name</th>")
+        self.assertNotContains(r_idx, "<th>File</th>")
+
+        # Text-only OP succeeds without a file and ignores submitted name/tripcode
+        form_txt = PostForm(
+            data={"name": "Alice#secret", "content": "Text-only thread"},
+            is_thread=True,
+            board=self.board_a,
+        )
+        self.assertTrue(form_txt.is_valid(), form_txt.errors)
+        self.assertEqual(form_txt.cleaned_data["name"], "")
+
+        with patch("board.services.check_ip_reputation"):
+            post = create_post(
+                board_id=self.board_a.id,
+                name="Alice#secret",
+                content="Text-only thread",
+                ip="198.51.100.180",
+            )
+        self.assertEqual(post.name, "Chef")
+        self.assertEqual(post.tripcode, "")
+
+        # Uploading a file to a text-only board is rejected in both form and service
+        png = SimpleUploadedFile("pic.png", _make_png_bytes(), content_type="image/png")
+        form_reject = PostForm(data={"content": "nope"}, files={"file": png}, is_thread=True, board=self.board_a)
+        self.assertFalse(form_reject.is_valid())
+        self.assertIn("file", form_reject.errors)
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(ValidationError):
+                create_post(board_id=self.board_a.id, content="nope", file=png, ip="198.51.100.181")
+
+        # Extension allowlist, require_file_on_op=False, allow_spoilers=False, max_body_length=40
+        self.board_b.allow_files = True
+        self.board_b.require_file_on_op = False
+        self.board_b.allow_spoilers = False
+        self.board_b.allowed_extensions = ".png"
+        self.board_b.max_body_length = 40
+        self.board_b.captcha_on_thread = False
+        self.board_b.captcha_on_reply = True
+        self.board_b.save()
+
+        # Text-only OP allowed when require_file_on_op=False
+        form_op_no_file = PostForm(data={"content": "Short OP"}, is_thread=True, board=self.board_b)
+        self.assertTrue(form_op_no_file.is_valid(), form_op_no_file.errors)
+
+        # Comment exceeding per-board max_body_length rejected
+        form_too_long = PostForm(data={"content": "x" * 45}, is_thread=True, board=self.board_b)
+        self.assertFalse(form_too_long.is_valid())
+        self.assertIn("content", form_too_long.errors)
+
+        # JPEG rejected when board only allows .png
+        jpg = SimpleUploadedFile("photo.jpg", _make_jpeg_with_exif(), content_type="image/jpeg")
+        form_bad_ext = PostForm(data={"content": "hi"}, files={"file": jpg}, is_thread=True, board=self.board_b)
+        self.assertFalse(form_bad_ext.is_valid())
+        self.assertIn("file", form_bad_ext.errors)
+
+        # PNG accepted, but spoiler forced False when allow_spoilers=False
+        png2 = SimpleUploadedFile("ok.png", _make_png_bytes(), content_type="image/png")
+        form_ok_png = PostForm(
+            data={"content": "ok", "spoiler": True},
+            files={"file": png2},
+            is_thread=True,
+            board=self.board_b,
+        )
+        self.assertTrue(form_ok_png.is_valid(), form_ok_png.errors)
+        self.assertFalse(form_ok_png.cleaned_data["spoiler"])
+
+        # Per-board captcha_on_reply=True enforces CAPTCHA on board_b replies while board_a remains False
+        form_b_reply = PostForm(data={"content": "reply"}, is_thread=False, board=self.board_b)
+        self.assertFalse(form_b_reply.is_valid())
+        self.assertIn("captcha", form_b_reply.errors)
+
+        form_a_reply = PostForm(data={"content": "reply"}, is_thread=False, board=self.board_a)
+        self.assertTrue(form_a_reply.is_valid(), form_a_reply.errors)
+
+    def test_per_board_wordfilters_archive_cooldowns_and_admin_restrictions(self):
+        thread_a, _, _ = self._create_thread_with_reply(board=self.board_a, ip="198.51.100.190")
+        thread_b, _, _ = self._create_thread_with_reply(board=self.board_b, ip="198.51.100.191")
+
+        # Board-scoped word filters apply only to board_a (and auto-ban is board-scoped, not global)
+        WordFilter.objects.create(board=self.board_a, pattern="meow", replacement="nya", action="replace")
+        WordFilter.objects.create(board=self.board_a, pattern="badonboarda", action="ban", reason="board-a rule")
+
+        self.board_a.reply_cooldown_seconds = 0
+        self.board_a.save(update_fields=["reply_cooldown_seconds"])
+        self.board_b.reply_cooldown_seconds = 0
+        self.board_b.save(update_fields=["reply_cooldown_seconds"])
+
+        with patch("board.services.check_ip_reputation"):
+            p_a = create_post(board_id=self.board_a.id, thread_id=thread_a.id, content="say meow", ip="198.51.100.192")
+            p_b = create_post(board_id=self.board_b.id, thread_id=thread_b.id, content="say meow", ip="198.51.100.193")
+            self.assertEqual(p_a.content, "say nya")
+            self.assertEqual(p_b.content, "say meow")
+
+            with self.assertRaises(WordBlockedException):
+                create_post(
+                    board_id=self.board_a.id,
+                    thread_id=thread_a.id,
+                    content="badonboarda",
+                    ip="198.51.100.194",
+                )
+            # Ban issued must be scoped to board_a, so poster can still post on board_b
+            self.assertTrue(Ban.objects.filter(board=self.board_a, ip_hash=hash_ip("198.51.100.194")).exists())
+            self.assertFalse(Ban.objects.filter(board__isnull=True, ip_hash=hash_ip("198.51.100.194")).exists())
+            p_b2 = create_post(
+                board_id=self.board_b.id,
+                thread_id=thread_b.id,
+                content="badonboarda is fine here",
+                ip="198.51.100.194",
+            )
+            self.assertIsNotNone(p_b2.id)
+
+        # Per-board cooldown enforcement
+        self.board_b.reply_cooldown_seconds = 120
+        self.board_b.save(update_fields=["reply_cooldown_seconds"])
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(CooldownException):
+                create_post(board_id=self.board_b.id, thread_id=thread_b.id, content="too fast", ip="198.51.100.194")
+
+        # Per-board archiving: board_a disables archive (hard delete on prune); board_b archives with 1-day retention
+        self.board_a.max_pages = 1
+        self.board_a.threads_per_page = 1
+        self.board_a.enable_archive = False
+        self.board_a.save()
+        extra_a = Thread.objects.create(board=self.board_a, post_count=1, last_bumped=timezone.now() + timedelta(seconds=10))
+        Post.objects.create(board=self.board_a, thread=extra_a, post_num=900, is_op=True, content="newer", ip_hash="x")
+        prune_old_threads(self.board_a)
+        self.assertFalse(Thread.objects.filter(id=thread_a.id).exists())
+
+        self.board_b.enable_archive = True
+        self.board_b.archive_retention_days = 1
+        self.board_b.save()
+        thread_b.is_archived = True
+        thread_b.archived_at = timezone.now() - timedelta(days=2)
+        thread_b.save(update_fields=["is_archived", "archived_at"])
+        purge_expired_archived_threads()
+        self.assertFalse(Thread.objects.filter(id=thread_b.id).exists())
+
+        # BoardAdmin blocks board-scoped mods from editing boards/rules; WordFilterAdmin scopes them strictly
+        scoped_mod = User.objects.create_user(username="rules_scoped_mod", password="pw", is_staff=True)
+        for model in (Board, WordFilter):
+            ct = ContentType.objects.get_for_model(model)
+            for action in ("view", "add", "change", "delete"):
+                scoped_mod.user_permissions.add(
+                    Permission.objects.get(content_type=ct, codename=f"{action}_{model._meta.model_name}")
+                )
+        self.board_a.moderators.add(scoped_mod)
+
+        site = AdminSite()
+        ba = BoardAdmin(Board, site)
+        wfa = WordFilterAdmin(WordFilter, site)
+        req = self.rf.post("/admin/")
+        req.user = scoped_mod
+        self.assertFalse(ba.has_change_permission(req, self.board_a))
+        self.assertFalse(ba.has_add_permission(req))
+        self.assertFalse(ba.has_delete_permission(req, self.board_a))
+
+        with self.assertRaises(PermissionDenied):
+            wfa.save_model(req, WordFilter(board=None, pattern="global_attempt"), None, False)
+
+        # BoardAdminForm rejects unsafe/unsupported extensions and oversized max_file_size_mb
+        bad_form = BoardAdminForm(
+            instance=self.board_a,
+            data={
+                "uri": "a",
+                "title": "Anime",
+                "display_order": 0,
+                "last_post_number": 10,
+                "bump_limit": 300,
+                "max_pages": 10,
+                "allowed_extensions": ".exe, .png",
+                "max_file_size_mb": 999,
+            },
+        )
+        self.assertFalse(bad_form.is_valid())
+        self.assertIn("allowed_extensions", bad_form.errors)
+        self.assertIn("max_file_size_mb", bad_form.errors)

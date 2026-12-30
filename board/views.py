@@ -618,7 +618,20 @@ def archive_view(request, uri):
         'board': board,
         'archive_rows': archive_rows,
         'page_obj': page_obj,
-        'ARCHIVE_RETENTION_DAYS': ARCHIVE_RETENTION_DAYS,
+        'ARCHIVE_RETENTION_DAYS': board.effective_archive_retention_days,
+        'archive_enabled': board.effective_enable_archive,
+    })
+
+
+def board_rules(request, uri):
+    record_active_visitor(get_client_ip(request))
+    board = get_object_or_404(Board.objects.select_related('category'), uri=uri)
+    return render(request, 'board/rules.html', {
+        'board': board,
+        'rules_html': render_homepage_text(board.rules) if board.rules else '',
+        'announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
+        'captcha_on_thread': board.is_captcha_required(is_thread=True),
+        'captcha_on_reply': board.is_captcha_required(is_thread=False),
     })
 
 
@@ -1237,7 +1250,7 @@ def board_index(request, uri, page=1):
     is_staff = is_staff_check(request.user)
 
     if request.method == 'POST':
-        form = PostForm(request.POST, request.FILES, is_thread=True, user=request.user)
+        form = PostForm(request.POST, request.FILES, is_thread=True, user=request.user, board=board)
         if form.is_valid():
             try:
                 password = form.cleaned_data.get('password')
@@ -1277,7 +1290,7 @@ def board_index(request, uri, page=1):
                 is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
                 form.add_error('file' if is_file_err else None, msg)
     else:
-        form = PostForm(is_thread=True, user=request.user)
+        form = PostForm(is_thread=True, user=request.user, board=board)
 
     try:
         page_num = int(page)
@@ -1288,7 +1301,7 @@ def board_index(request, uri, page=1):
         raise Http404("Page does not exist.")
 
     thread_queryset = Thread.objects.filter(board=board, is_archived=False).order_by('-is_sticky', '-last_bumped')
-    paginator = Paginator(thread_queryset, THREADS_PER_PAGE)
+    paginator = Paginator(thread_queryset, board.effective_threads_per_page)
 
     try:
         page_obj = paginator.page(page_num)
@@ -1383,7 +1396,7 @@ def board_index(request, uri, page=1):
         })
 
     captcha_token = ""
-    if is_captcha_required(is_thread=True):
+    if board.is_captcha_required(is_thread=True):
         _, captcha_token = generate_captcha_challenge()
 
     return render(request, 'board/index.html', {
@@ -1394,13 +1407,16 @@ def board_index(request, uri, page=1):
         'has_next_page': has_next_page,
         'form': form,
         'captcha_token': captcha_token,
+        'board_announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
+        'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),
         'can_global_ban': user_can_issue_global_ban(request.user),
     })
 
 
-def _ajax_captcha_payload(is_thread: bool = False) -> dict:
-    if not is_captcha_required(is_thread=is_thread):
+def _ajax_captcha_payload(board: Board | None = None, is_thread: bool = False) -> dict:
+    req = board.is_captcha_required(is_thread=is_thread) if board is not None else is_captcha_required(is_thread=is_thread)
+    if not req:
         return {}
     _, new_token = generate_captcha_challenge()
     return {
@@ -1423,7 +1439,7 @@ def thread_detail(request, uri, thread_id):
                 return JsonResponse({'ok': False, 'error': err_msg}, status=400)
             return HttpResponseBadRequest(err_msg)
 
-        form = PostForm(request.POST, request.FILES, is_thread=False, user=request.user)
+        form = PostForm(request.POST, request.FILES, is_thread=False, user=request.user, board=board)
         if form.is_valid():
             try:
                 password = form.cleaned_data.get('password')
@@ -1449,7 +1465,7 @@ def thread_detail(request, uri, thread_id):
                         'thread_id': thread.id,
                         'redirect_url': f"{request.path}#p{post.post_num}",
                     }
-                    payload.update(_ajax_captcha_payload(is_thread=False))
+                    payload.update(_ajax_captcha_payload(board=board, is_thread=False))
                     return JsonResponse(payload, status=201)
 
                 return redirect(f"{request.path}#p{post.post_num}")
@@ -1478,7 +1494,7 @@ def thread_detail(request, uri, thread_id):
                 msg = e.messages[0] if hasattr(e, 'messages') else str(e)
                 if is_ajax:
                     payload = {'ok': False, 'error': msg}
-                    payload.update(_ajax_captcha_payload(is_thread=False))
+                    payload.update(_ajax_captcha_payload(board=board, is_thread=False))
                     return JsonResponse(payload, status=400)
                 is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
                 form.add_error('file' if is_file_err else None, msg)
@@ -1489,7 +1505,7 @@ def thread_detail(request, uri, thread_id):
                     first_error = str(field_errors[0])
                     break
             payload = {'ok': False, 'error': first_error, 'errors': form.errors.get_json_data()}
-            payload.update(_ajax_captcha_payload(is_thread=False))
+            payload.update(_ajax_captcha_payload(board=board, is_thread=False))
             return JsonResponse(payload, status=400)
     else:
         quote_num = request.GET.get('quote')
@@ -1497,7 +1513,7 @@ def thread_detail(request, uri, thread_id):
         if quote_num and quote_num.isdigit():
             initial_data['content'] = f">>{quote_num}\n"
 
-        form = PostForm(initial=initial_data, is_thread=False, user=request.user)
+        form = PostForm(initial=initial_data, is_thread=False, user=request.user, board=board)
 
     posts = list(thread.posts.prefetch_related('backlinks__board').order_by('post_num'))
     op_post = posts[0] if posts else None
@@ -1522,7 +1538,7 @@ def thread_detail(request, uri, thread_id):
     ]
 
     captcha_token = ""
-    if is_captcha_required(is_thread=False):
+    if board.is_captcha_required(is_thread=False):
         _, captcha_token = generate_captcha_challenge()
 
     return render(request, 'board/thread.html', {
@@ -1531,6 +1547,8 @@ def thread_detail(request, uri, thread_id):
         'posts': rendered_posts,
         'form': form,
         'captcha_token': captcha_token,
+        'board_announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
+        'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),
         'can_global_ban': user_can_issue_global_ban(request.user),
     })

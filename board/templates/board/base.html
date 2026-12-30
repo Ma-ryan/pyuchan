@@ -15,17 +15,18 @@
     </script>
     <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
-    <!-- Dynamic Style Selector: Checks cookie, defaults to Burichan (Yotsuba B) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=29">
+    <!-- Dynamic Style Selector: Checks cookie, falls back to board default or Burichan (Yotsuba B) -->
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% else %}burichan.css{% endif %}?v=31">
     <script>
         (function() {
+            var boardDefault = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
-            var style = m ? decodeURIComponent(m[1]) : 'burichan';
+            var style = m ? decodeURIComponent(m[1]) : boardDefault;
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
                 var cssFile = style === 'futaba' ? 'futaba.css' : (style === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                link.href = baseUrl + cssFile + '?v=29';
+                link.href = baseUrl + cssFile + '?v=31';
             }
         })();
     </script>
@@ -141,12 +142,13 @@
     <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
     <script src="{% static 'board/js/backlinks.js' %}?v=6"></script>
     <script src="{% static 'board/js/image_expansion.js' %}?v=3"></script>
-    <script src="{% static 'board/js/quick_reply.js' %}?v=8"></script>
+    <script src="{% static 'board/js/quick_reply.js' %}?v=9"></script>
     <script src="{% static 'board/js/thread_updater.js' %}?v=4"></script>
     <script src="{% static 'board/js/board_qol.js' %}?v=1"></script>
     <script>
         (function() {
             var styleBaseUrl = "{% static 'board/css/' %}";
+            var boardDefaultStyle = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
             var styleChannel = (typeof BroadcastChannel !== 'undefined') ? new BroadcastChannel('pyuchan_style') : null;
 
             function applyBoardStyle(styleName, broadcast) {
@@ -156,7 +158,7 @@
                 var link = document.getElementById('board-style');
                 if (link) {
                     var cssFile = styleName === 'futaba' ? 'futaba.css' : (styleName === 'tomorrow' ? 'tomorrow.css' : 'burichan.css');
-                    link.href = styleBaseUrl + cssFile + '?v=29';
+                    link.href = styleBaseUrl + cssFile + '?v=31';
                 }
                 document.querySelectorAll('.style-selector, #style-selector').forEach(function(el) {
                     el.value = styleName;
@@ -188,7 +190,7 @@
             // Set initial dropdown state on load
             document.addEventListener('DOMContentLoaded', function() {
                 var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
-                var activeStyle = m ? decodeURIComponent(m[1]) : 'burichan';
+                var activeStyle = m ? decodeURIComponent(m[1]) : boardDefaultStyle;
                 applyBoardStyle(activeStyle, false);
             });
         })();

@@ -1,0 +1,136 @@
+{% extends 'board/base.html' %}
+
+{% block title %}/{{ board.uri }}/ - Rules - {{ site_title }}{% endblock %}
+
+{% block content %}
+<div class="board-header">
+    <div class="board-title">/{{ board.uri }}/ - {{ board.title }}</div>
+    {% if board.subtitle %}<div class="board-subtitle">{{ board.subtitle }}</div>{% endif %}
+</div>
+
+<hr>
+
+<div class="nav-links">
+    [<a href="{% url 'board:index' board.uri %}">Return</a>]
+    [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
+    [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
+    [<a href="{% url 'board:search' board.uri %}">Search</a>]
+</div>
+
+<hr>
+
+<div class="board-rules-page">
+    {% if announcement_html %}
+    <div class="board-rules-card">
+        <div class="board-rules-card-header">Announcement</div>
+        <div class="board-rules-card-body">
+            {{ announcement_html }}
+        </div>
+    </div>
+    {% endif %}
+
+    <div class="board-rules-card">
+        <div class="board-rules-card-header">/{{ board.uri }}/ Rules</div>
+        <div class="board-rules-card-body">
+            {% if rules_html %}
+                {{ rules_html }}
+            {% else %}
+                <p style="margin: 0; color: var(--file-info-color);">No custom board rules have been configured for /{{ board.uri }}/ yet.</p>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="board-rules-card">
+        <div class="board-rules-card-header">Board Settings &amp; Posting Limits</div>
+        <div class="board-rules-card-body" style="padding: 0;">
+            <table class="board-limits-table">
+                <tbody>
+                    <tr>
+                        <th>Board Classification</th>
+                        <td>{% if board.effective_is_nsfw %}<strong style="color: #af0a0f;">NSFW</strong>{% else %}Worksafe{% endif %}</td>
+                    </tr>
+                    <tr>
+                        <th>Posting Identity</th>
+                        <td>
+                            {% if board.forced_anonymity %}
+                                <strong>Forced Anonymity</strong> (names and tripcodes disabled; default name: <code>{{ board.effective_default_anonymous_name }}</code>)
+                            {% else %}
+                                Optional name / tripcode (default name: <code>{{ board.effective_default_anonymous_name }}</code>)
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>File Uploads</th>
+                        <td>
+                            {% if board.allow_files %}
+                                Enabled &mdash; {{ board.effective_file_summary }}<br>
+                                Max file size: <strong>{{ board.effective_max_file_size_display }}</strong> |
+                                File required for new threads: <strong>{% if board.require_file_on_op %}Yes{% else %}No (text-only OPs allowed){% endif %}</strong> |
+                                Spoiler images: <strong>{% if board.allow_spoilers %}Allowed{% else %}Disabled{% endif %}</strong>
+                            {% else %}
+                                <strong>Disabled</strong> (text-only board)
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Comment Limit</th>
+                        <td>
+                            Max <strong>{{ board.effective_max_body_length }}</strong> characters
+                            {% if board.allow_files %}
+                                ({% if board.effective_allow_empty_comment_with_file %}empty comment allowed with file{% else %}comment required with file{% endif %})
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Thread Limits</th>
+                        <td>
+                            Bump limit: <strong>{% if board.bump_limit %}{{ board.bump_limit }} posts{% else %}Unlimited{% endif %}</strong> |
+                            Max posts per thread: <strong>{{ board.effective_max_thread_posts }}</strong> |
+                            Pages: <strong>{% if board.max_pages %}{{ board.max_pages }} ({{ board.effective_threads_per_page }} threads/page){% else %}Unlimited (immortal threads){% endif %}</strong>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Archiving</th>
+                        <td>
+                            {% if board.effective_enable_archive %}
+                                Enabled (pruned threads retained for <strong>{{ board.effective_archive_retention_days }}</strong> day(s))
+                            {% else %}
+                                Disabled (pruned threads are deleted immediately)
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Cooldowns</th>
+                        <td>
+                            New threads: <strong>{{ board.effective_thread_cooldown_seconds }}s</strong> |
+                            Replies: <strong>{{ board.effective_reply_cooldown_seconds }}s</strong>
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>CAPTCHA</th>
+                        <td>
+                            New threads: <strong>{% if captcha_on_thread %}Required{% else %}Not required{% endif %}</strong> |
+                            Replies: <strong>{% if captcha_on_reply %}Required{% else %}Not required{% endif %}</strong>
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
+<hr>
+
+<div class="nav-links" style="display: flex; justify-content: space-between; align-items: center;">
+    <div>
+        [<a href="{% url 'board:index' board.uri %}">Return to /{{ board.uri }}/</a>]
+    </div>
+    <label style="font-size: 8.5pt;">Style:
+        <select class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+            <option value="burichan">Yotsuba B</option>
+            <option value="futaba">Yotsuba</option>
+            <option value="tomorrow">Tomorrow (Dark)</option>
+        </select>
+    </label>
+</div>
+{% endblock %}

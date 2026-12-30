@@ -51,12 +51,24 @@
     </dialog>
 {% endif %}
 
+{% if board_announcement_html %}
+<div class="board-announcement">
+    {{ board_announcement_html }}
+</div>
+{% endif %}
+
 {% if thread.is_archived %}
     <div style="text-align: center; font-weight: bold; color: #af0a0f; margin: 1em auto; background: #eef2ff; border: 1px solid #b7c5d9; padding: 8px; max-width: 600px;">
         This thread is archived. You cannot post a reply anymore.
     </div>
 {% elif not thread.is_locked or user.is_staff %}
-    <div class="post-form-container" id="post-box">
+    <div class="post-form-container"
+         id="post-box"
+         data-forced-anon="{% if board.forced_anonymity %}1{% else %}0{% endif %}"
+         data-allow-files="{% if board.allow_files %}1{% else %}0{% endif %}"
+         data-allow-spoilers="{% if board.allow_spoilers %}1{% else %}0{% endif %}"
+         data-anon-name="{{ board.effective_default_anonymous_name }}"
+         data-max-body="{{ board.effective_max_body_length }}">
         <form method="post" action="{% url 'board:thread' board.uri thread.id %}" enctype="multipart/form-data" class="post-form">
             {% csrf_token %}
 
@@ -73,6 +85,7 @@
                         <th>URL</th>
                         <td>{{ form.url }}</td>
                     </tr>
+                    {% if not board.forced_anonymity %}
                     <tr>
                         <th>Name</th>
                         <td>
@@ -84,6 +97,12 @@
                             {% endif %}
                         </td>
                     </tr>
+                    {% elif user.is_staff and form.capcode %}
+                    <tr>
+                        <th>Capcode</th>
+                        <td>{{ form.capcode }}</td>
+                    </tr>
+                    {% endif %}
                     <tr>
                         <th>Email</th>
                         <td>{{ form.email }}</td>
@@ -122,18 +141,22 @@
                         </td>
                     </tr>
                     {% endif %}
+                    {% if board.allow_files %}
                     <tr>
                         <th>File</th>
                         <td>
                             {{ form.file }}
+                            {% if board.allow_spoilers %}
                             <label style="font-size: 8.5pt; margin-left: 6px; user-select: none;">
                                 {{ form.spoiler }} Spoiler
                             </label>
+                            {% endif %}
                             {% if form.file.errors %}
                                 <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.file.errors.0 }}</div>
                             {% endif %}
                         </td>
                     </tr>
+                    {% endif %}
                     <tr>
                         <th>Password</th>
                         <td>
@@ -144,6 +167,28 @@
                 </tbody>
             </table>
         </form>
+
+        <!-- Posting Info & Collapsible Rules Blotter -->
+        <div class="board-rules-blotter">
+            <ul>
+                {% if board.allow_files %}
+                    <li>Supported file types: {{ board.effective_file_summary }}. Maximum file size: <strong>{{ board.effective_max_file_size_display }}</strong>.</li>
+                {% else %}
+                    <li>Text-only board &mdash; file uploads are disabled.</li>
+                {% endif %}
+                {% if board.forced_anonymity %}
+                    <li>Forced anonymity is enabled on this board.</li>
+                {% endif %}
+                <li>Please review the <a href="{% url 'board:rules' board.uri %}">/{{ board.uri }}/ rules &amp; limits</a> before posting.</li>
+            </ul>
+            {% if board_rules_html %}
+            <details class="board-rules-details">
+                <summary>Show /{{ board.uri }}/ Rules</summary>
+                <div class="board-rules-body">{{ board_rules_html }}</div>
+            </details>
+            {% endif %}
+        </div>
+
         {% if form.errors %}
         <script>
             document.addEventListener('DOMContentLoaded', () => {
@@ -169,6 +214,7 @@
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
     [<a href="{% url 'board:search' board.uri %}">Search</a>]
+    [<a href="{% url 'board:rules' board.uri %}">Rules</a>]
     [<a href="#bottom">Bottom</a>]
 </div>
 
@@ -298,6 +344,7 @@
             [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
             [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
             [<a href="{% url 'board:search' board.uri %}">Search</a>]
+            [<a href="{% url 'board:rules' board.uri %}">Rules</a>]
             [<a href="#">Top</a>]
         </div>
 
@@ -340,6 +387,7 @@
     [<a href="{% url 'board:catalog' board.uri %}">Catalog</a>]
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
     [<a href="{% url 'board:search' board.uri %}">Search</a>]
+    [<a href="{% url 'board:rules' board.uri %}">Rules</a>]
     [<a href="#">Top</a>]
 </div>
 
