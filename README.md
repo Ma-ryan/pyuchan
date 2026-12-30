@@ -340,7 +340,7 @@ server {
     # for strongest isolation, serve /media/ from a separate cookie-less domain).
     # Note: Ensure `image/jxl jxl;` is included in /etc/nginx/mime.types.
     location /media/ {
-        alias /opt/pyuchan/media/;
+        root /opt/pyuchan;
         expires 7d;
         add_header Cache-Control "public, max-age=604800" always;
         add_header X-Content-Type-Options "nosniff" always;

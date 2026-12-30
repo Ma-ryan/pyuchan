@@ -4,6 +4,7 @@ import ipaddress
 import os
 from pathlib import Path
 import re
+from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
@@ -72,6 +73,11 @@ from .services import (
 )
 
 MAX_DELETION_PASSWORD_LENGTH = 32
+MAX_CATALOG_THREADS = 500
+
+
+def _is_ascii_digits(val: str) -> bool:
+    return bool(val) and val.isascii() and val.isdigit()
 
 
 def _get_security_cache():
@@ -166,7 +172,7 @@ def require_staff_permission(perm: str):
         @wraps(view_func)
         def _wrapped(request, *args, **kwargs):
             if not request.user.is_authenticated:
-                return redirect(f"{reverse('admin:login')}?next={request.get_full_path()}")
+                return redirect(f"{reverse('admin:login')}?{urlencode({'next': request.get_full_path()})}")
             if not (request.user.is_staff and request.user.has_perm(perm)):
                 return HttpResponseForbidden("You do not have permission to perform this moderation action.")
             uri = kwargs.get('uri')
@@ -480,33 +486,34 @@ def public_bans(request):
 
 @require_POST
 def submit_ban_appeal(request, ban_id):
-    ban = get_object_or_404(Ban.objects.select_related('board'), id=ban_id)
     client_ip = get_client_ip(request)
-
-    if not ban_matches_ip(ban, client_ip):
-        return HttpResponseForbidden("You can only appeal an active ban affecting your connection.")
-
-    board = ban.board or Board.objects.order_by('uri').first()
     message_text = request.POST.get('appeal_message', '').strip()[:1000]
     appeal_error = ""
     appeal_success = ""
 
-    existing_pending = ban.appeals.filter(status='pending').first()
-    if existing_pending:
-        appeal_error = "You already have a pending appeal for this ban."
-    elif ban.appeals.count() >= 2:
-        appeal_error = "Maximum number of appeals reached for this ban."
-    elif len(message_text) < 5:
-        appeal_error = "Please enter at least 5 characters explaining your appeal."
-    else:
-        BanAppeal.objects.create(
-            ban=ban,
-            ip_hash=hash_ip(client_ip),
-            message=message_text,
-        )
-        appeal_success = "Your appeal has been submitted for staff review."
+    with transaction.atomic():
+        ban = get_object_or_404(Ban.objects.select_for_update().select_related('board'), id=ban_id)
+        if not ban_matches_ip(ban, client_ip):
+            return HttpResponseForbidden("You can only appeal an active ban affecting your connection.")
 
-    latest_appeal = ban.appeals.first()
+        existing_pending = ban.appeals.filter(status='pending').first()
+        if existing_pending:
+            appeal_error = "You already have a pending appeal for this ban."
+        elif ban.appeals.count() >= 2:
+            appeal_error = "Maximum number of appeals reached for this ban."
+        elif len(message_text) < 5:
+            appeal_error = "Please enter at least 5 characters explaining your appeal."
+        else:
+            BanAppeal.objects.create(
+                ban=ban,
+                ip_hash=hash_ip(client_ip),
+                message=message_text,
+            )
+            appeal_success = "Your appeal has been submitted for staff review."
+
+        latest_appeal = ban.appeals.first()
+
+    board = ban.board or Board.objects.order_by('uri').first()
     return render(request, 'board/banned.html', {
         'board': board,
         'ban': ban,
@@ -544,9 +551,9 @@ def mod_notice_post(request, uri):
     post_id = request.POST.get('post_id', '').strip()
     notice_text = request.POST.get('notice_text', '').strip()[:255]
 
-    if not post_id.isdigit():
+    if not _is_ascii_digits(post_id):
         raise Http404("Invalid post ID.")
-    post = get_object_or_404(Post, id=post_id, board=board)
+    post = get_object_or_404(Post, id=int(post_id), board=board)
     post.mod_notice = notice_text
     post.save(update_fields=['mod_notice'])
 
@@ -1046,17 +1053,9 @@ def mod_ban_user(request, uri):
     if is_global and not user_can_issue_global_ban(request.user):
         return HttpResponseForbidden("Board-scoped moderators cannot issue global bans.")
 
-    if not post_id.isdigit():
+    if not _is_ascii_digits(post_id):
         raise Http404("Invalid post ID.")
-    post = get_object_or_404(Post, id=post_id, board=board)
-
-    if is_range_ban:
-        if not post.ip_subnet_hash:
-            messages.error(request, f"Cannot range-ban poster of No. {post.post_num}: no subnet hash recorded.")
-            return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
-    elif not post.ip_hash:
-        messages.error(request, f"Cannot ban poster of No. {post.post_num}: no IP hash recorded.")
-        return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+    post_pk = int(post_id)
 
     if is_permanent:
         expires = None
@@ -1092,6 +1091,20 @@ def mod_ban_user(request, uri):
         dur_str = f"{duration_val} {unit}"
 
     with transaction.atomic():
+        post = get_object_or_404(
+            Post.objects.select_for_update().select_related('thread'),
+            id=post_pk,
+            board=board,
+        )
+
+        if is_range_ban:
+            if not post.ip_subnet_hash:
+                messages.error(request, f"Cannot range-ban poster of No. {post.post_num}: no subnet hash recorded.")
+                return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+        elif not post.ip_hash:
+            messages.error(request, f"Cannot ban poster of No. {post.post_num}: no IP hash recorded.")
+            return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
         Ban.objects.create(
             board=None if is_global else board,
             ip_hash=post.ip_hash,
@@ -1190,7 +1203,7 @@ def catalog(request, uri):
             size = 'small'
         update_size_cookie = False
 
-    query = request.GET.get('q', '').strip()
+    query = request.GET.get('q', '').strip()[:100]
 
     thread_qs = Thread.objects.filter(board=board, is_archived=False).annotate(
         image_replies_count=Count('posts', filter=Q(posts__is_op=False, posts__image__isnull=False) & ~Q(posts__image=""))
@@ -1203,7 +1216,12 @@ def catalog(request, uri):
     else:
         thread_qs = thread_qs.order_by('-is_sticky', '-last_bumped')
 
-    threads = list(thread_qs)
+    catalog_cap = (
+        min(board.max_pages * board.effective_threads_per_page, 1000)
+        if board.max_pages > 0
+        else MAX_CATALOG_THREADS
+    )
+    threads = list(thread_qs[:catalog_cap])
     thread_ids = [t.id for t in threads]
 
     op_map = {}
@@ -1540,9 +1558,9 @@ def thread_detail(request, uri, thread_id):
             payload.update(_ajax_captcha_payload(board=board, is_thread=False))
             return JsonResponse(payload, status=400)
     else:
-        quote_num = request.GET.get('quote')
+        quote_num = (request.GET.get('quote') or '').strip()
         initial_data = {}
-        if quote_num and quote_num.isdigit():
+        if _is_ascii_digits(quote_num) and len(quote_num) <= 9:
             initial_data['content'] = f">>{quote_num}\n"
 
         form = PostForm(initial=initial_data, is_thread=False, user=request.user, board=board)

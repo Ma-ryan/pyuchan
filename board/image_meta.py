@@ -16,6 +16,25 @@ _JPEG_STRIP_MARKERS = frozenset({0xE1, 0xEC, 0xED, 0xFE})
 
 _WEBP_STRIP_CHUNKS = frozenset({b"EXIF", b"XMP "})
 
+# Upper bound on parsed container boxes/chunks/segments to defeat crafted CPU-DoS files
+_MAX_CONTAINER_ELEMENTS = 4096
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# Critical, color-management, and APNG animation chunks retained during lossless stripping.
+# Drops eXIf, tEXt, zTXt, iTXt, tIME, and unknown private metadata chunks.
+_PNG_KEEP_CHUNKS = frozenset({
+    b"IHDR", b"PLTE", b"IDAT", b"IEND",
+    b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP",
+    b"sBIT", b"bKGD", b"pHYs", b"cICP", b"mDCV", b"cLLI",
+    b"acTL", b"fcTL", b"fdAT",
+})
+
+# GIF Application Extensions retained for animation looping (drops XMP DataXMP etc.)
+_GIF_KEEP_APP_IDS = frozenset({
+    b"NETSCAPE2.0",
+    b"ANIMEXTS1.0",
+})
+
 
 def _extract_jpeg_orientation(raw_data: bytes) -> int:
     """Reads only EXIF Orientation tag (0x0112) if present and in 2..8, else 1."""
@@ -64,8 +83,12 @@ def strip_jpeg_metadata(raw_data: bytes) -> bytes:
     pos = 2
     found_sos = False
     found_eoi = False
+    segments_seen = 0
 
     while pos < n:
+        segments_seen += 1
+        if segments_seen > _MAX_CONTAINER_ELEMENTS:
+            raise ValueError("JPEG contains too many marker segments.")
         if raw_data[pos] != 0xFF:
             raise ValueError("Malformed JPEG marker stream.")
 
@@ -171,8 +194,12 @@ def strip_webp_metadata(raw_data: bytes) -> bytes:
     chunks_out = bytearray()
     has_image_chunk = False
     pos = 12
+    chunks_seen = 0
 
     while pos < riff_end:
+        chunks_seen += 1
+        if chunks_seen > _MAX_CONTAINER_ELEMENTS:
+            raise ValueError("WebP container contains too many chunks.")
         if pos + 8 > riff_end:
             raise ValueError("Truncated WebP chunk header.")
         fourcc = raw_data[pos:pos + 4]
@@ -209,3 +236,147 @@ def strip_webp_metadata(raw_data: bytes) -> bytes:
 
     total_riff_size = 4 + len(chunks_out)
     return b"RIFF" + struct.pack("<I", total_riff_size) + b"WEBP" + bytes(chunks_out)
+
+
+def strip_png_metadata(raw_data: bytes) -> bytes:
+    """
+    Losslessly strips eXIf, tEXt, zTXt, iTXt, tIME, unknown ancillary chunks,
+    and trailing post-IEND bytes from both static PNGs and animated APNGs
+    without re-encoding any IDAT/fdAT pixel streams.
+    """
+    n = len(raw_data)
+    if n < 8 or raw_data[:8] != _PNG_SIGNATURE:
+        raise ValueError("Invalid PNG header.")
+
+    out = bytearray(_PNG_SIGNATURE)
+    pos = 8
+    found_ihdr = False
+    found_idat = False
+    found_iend = False
+    chunks_seen = 0
+
+    while pos < n:
+        chunks_seen += 1
+        if chunks_seen > _MAX_CONTAINER_ELEMENTS:
+            raise ValueError("PNG contains too many chunks.")
+        if pos + 12 > n:
+            raise ValueError("Truncated PNG chunk header.")
+        chunk_len = struct.unpack(">I", raw_data[pos:pos + 4])[0]
+        chunk_type = raw_data[pos + 4:pos + 8]
+        chunk_end = pos + 12 + chunk_len
+        if chunk_end > n:
+            raise ValueError("Truncated PNG chunk payload.")
+
+        if chunk_type == b"IHDR":
+            found_ihdr = True
+        elif chunk_type == b"IDAT":
+            found_idat = True
+
+        if chunk_type in _PNG_KEEP_CHUNKS:
+            out.extend(raw_data[pos:chunk_end])
+
+        pos = chunk_end
+        if chunk_type == b"IEND":
+            found_iend = True
+            break
+
+    if not found_ihdr or not found_idat or not found_iend:
+        raise ValueError("Incomplete PNG image stream.")
+
+    return bytes(out)
+
+
+def _skip_gif_subblocks(raw_data: bytes, pos: int, n: int) -> int:
+    subblocks = 0
+    while True:
+        subblocks += 1
+        if subblocks > _MAX_CONTAINER_ELEMENTS * 4:
+            raise ValueError("GIF contains too many sub-blocks.")
+        if pos >= n:
+            raise ValueError("Truncated GIF sub-block.")
+        block_size = raw_data[pos]
+        pos += 1
+        if block_size == 0:
+            return pos
+        if pos + block_size > n:
+            raise ValueError("Truncated GIF sub-block data.")
+        pos += block_size
+
+
+def strip_gif_metadata(raw_data: bytes) -> bytes:
+    """
+    Losslessly strips Comment extensions (0x21 0xFE), non-animation Application
+    extensions (such as XMP DataXMP), and trailing post-trailer bytes from
+    static and animated GIF87a/GIF89a files without altering frames or timings.
+    """
+    n = len(raw_data)
+    if n < 14 or raw_data[:6] not in (b"GIF87a", b"GIF89a"):
+        raise ValueError("Invalid GIF header.")
+
+    packed = raw_data[10]
+    gct_size = 3 * (1 << ((packed & 0x07) + 1)) if (packed & 0x80) else 0
+    pos = 13 + gct_size
+    if pos > n:
+        raise ValueError("Truncated GIF global color table.")
+
+    out = bytearray(raw_data[:pos])
+    has_image = False
+    found_trailer = False
+    blocks_seen = 0
+
+    while pos < n:
+        blocks_seen += 1
+        if blocks_seen > _MAX_CONTAINER_ELEMENTS:
+            raise ValueError("GIF contains too many blocks.")
+        introducer = raw_data[pos]
+
+        if introducer == 0x3B:  # Trailer
+            out.append(0x3B)
+            found_trailer = True
+            break
+
+        if introducer == 0x2C:  # Image Descriptor
+            if pos + 10 > n:
+                raise ValueError("Truncated GIF image descriptor.")
+            img_packed = raw_data[pos + 9]
+            lct_size = 3 * (1 << ((img_packed & 0x07) + 1)) if (img_packed & 0x80) else 0
+            data_start = pos + 10 + lct_size
+            if data_start >= n:
+                raise ValueError("Truncated GIF image data.")
+            # Skip LZW minimum code size byte (1 byte) + image data sub-blocks
+            block_end = _skip_gif_subblocks(raw_data, data_start + 1, n)
+            out.extend(raw_data[pos:block_end])
+            has_image = True
+            pos = block_end
+            continue
+
+        if introducer == 0x21:  # Extension
+            if pos + 2 > n:
+                raise ValueError("Truncated GIF extension.")
+            label = raw_data[pos + 1]
+            ext_end = _skip_gif_subblocks(raw_data, pos + 2, n)
+
+            if label == 0xFE:
+                # Strip Comment Extension
+                pass
+            elif label == 0xFF:
+                # Application Extension: retain only animation loop extensions
+                if pos + 14 <= ext_end and raw_data[pos + 2] == 11:
+                    app_id = raw_data[pos + 3:pos + 14]
+                    if app_id in _GIF_KEEP_APP_IDS:
+                        out.extend(raw_data[pos:ext_end])
+            elif label in (0xF9, 0x01):
+                # Graphic Control Extension / Plain Text Extension
+                out.extend(raw_data[pos:ext_end])
+
+            pos = ext_end
+            continue
+
+        raise ValueError("Malformed GIF block stream.")
+
+    if not has_image:
+        raise ValueError("GIF does not contain image data.")
+    if not found_trailer:
+        out.append(0x3B)
+
+    return bytes(out)

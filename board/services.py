@@ -4,6 +4,7 @@ import io
 import ipaddress
 import os
 import re
+import secrets
 import time
 from collections import defaultdict
 from datetime import timedelta
@@ -39,7 +40,12 @@ from .conf import (
     ARCHIVE_RETENTION_DAYS,
 )
 from .dnsbl import check_ip_reputation, ProxyBlockedException
-from .image_meta import strip_jpeg_metadata, strip_webp_metadata
+from .image_meta import (
+    strip_gif_metadata,
+    strip_jpeg_metadata,
+    strip_png_metadata,
+    strip_webp_metadata,
+)
 from .jxl import strip_jxl_metadata
 from .models import Ban, BanAppeal, Board, HomepageConfig, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
@@ -587,40 +593,29 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
       lossless VP8L, and animated WebP).
     - JPEG XL (.jxl): lossless ISOBMFF container box stripping (bare
       codestreams preserved byte-for-byte).
-    - PNG (.png): lossless re-encode dropping ancillary text/EXIF chunks
-      (animated APNG preserved untouched).
-    - GIF (.gif): preserved untouched.
+    - PNG (.png): lossless chunk filtering stripping eXIf/tEXt/zTXt/iTXt/tIME
+      for both static PNGs and animated APNGs without re-encoding pixels.
+    - GIF (.gif): lossless Comment & XMP extension stripping preserving frames
+      and animation loop extensions.
     """
-    if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.jxl'):
+    if ext not in ('.jpg', '.jpeg', '.png', '.webp', '.jxl', '.gif'):
         return raw_data
 
     try:
         if ext == '.jxl':
             stripped = strip_jxl_metadata(raw_data, Image.MAX_IMAGE_PIXELS)
-            with Image.open(io.BytesIO(stripped)) as img:
-                img.verify()
-            return stripped
-
-        if ext in ('.jpg', '.jpeg'):
+        elif ext in ('.jpg', '.jpeg'):
             stripped = strip_jpeg_metadata(raw_data)
-            with Image.open(io.BytesIO(stripped)) as img:
-                img.verify()
-            return stripped
-
-        if ext == '.webp':
+        elif ext == '.webp':
             stripped = strip_webp_metadata(raw_data)
-            with Image.open(io.BytesIO(stripped)) as img:
-                img.verify()
-            return stripped
+        elif ext == '.png':
+            stripped = strip_png_metadata(raw_data)
+        else:
+            stripped = strip_gif_metadata(raw_data)
 
-        # PNG: lossless save drops eXIf/tEXt/iTXt/zTXt chunks cleanly
-        with Image.open(io.BytesIO(raw_data)) as img:
-            if getattr(img, 'is_animated', False):
-                return raw_data
-            img = ImageOps.exif_transpose(img)
-            out = io.BytesIO()
-            img.save(out, format='PNG', optimize=True)
-            return out.getvalue()
+        with Image.open(io.BytesIO(stripped)) as img:
+            img.verify()
+        return stripped
     except Exception:
         raise ValidationError("The uploaded file is not a valid or supported image.")
 
@@ -665,31 +660,35 @@ def prepare_raw_upload(uploaded_file, board: Board | None = None):
 # --- Thread Pruning & Expiry ---
 
 def prune_old_threads(board: Board) -> None:
-    if board.max_pages <= 0:
-        return
+    with transaction.atomic():
+        locked_board = Board.objects.select_for_update().filter(id=board.id).first()
+        if not locked_board or locked_board.max_pages <= 0:
+            return
 
-    max_threads = board.max_pages * board.effective_threads_per_page
+        max_threads = locked_board.max_pages * locked_board.effective_threads_per_page
 
-    active_thread_ids = list(
-        Thread.objects.filter(board=board, is_archived=False)
-        .order_by("-is_sticky", "-last_bumped")
-        .values_list("id", flat=True)[:max_threads]
-    )
+        active_thread_ids = list(
+            Thread.objects.filter(board=locked_board, is_archived=False)
+            .order_by("-is_sticky", "-last_bumped")
+            .values_list("id", flat=True)[:max_threads]
+        )
 
-    overflow_threads = (
-        Thread.objects.filter(board=board, is_archived=False)
-        .exclude(id__in=active_thread_ids)
-    )
+        overflow_ids = list(
+            Thread.objects.filter(board=locked_board, is_archived=False)
+            .exclude(id__in=active_thread_ids)
+            .values_list("id", flat=True)
+        )
+        if not overflow_ids:
+            return
 
-    if board.effective_enable_archive:
-        now = timezone.now()
-        overflow_threads.update(is_archived=True, archived_at=now)
-    else:
-        with transaction.atomic():
-            overflow_posts = list(Post.objects.filter(thread__in=overflow_threads))
+        if locked_board.effective_enable_archive:
+            now = timezone.now()
+            Thread.objects.filter(id__in=overflow_ids).update(is_archived=True, archived_at=now)
+        else:
+            overflow_posts = list(Post.objects.filter(thread_id__in=overflow_ids))
             for p in overflow_posts:
                 delete_post_media(p)
-            overflow_threads.delete()
+            Thread.objects.filter(id__in=overflow_ids).delete()
 
 
 def purge_expired_archived_threads():
@@ -866,7 +865,7 @@ def create_post(
                 image_width=None,
                 image_height=None,
                 is_spoiler=bool(is_spoiler and file and board.allow_spoilers),
-                capcode=capcode if capcode in ('mod', 'admin') else 'none',
+                capcode=capcode if (is_staff and capcode in ('mod', 'admin')) else 'none',
             )
 
             if content:
@@ -1001,8 +1000,10 @@ def sanitize_homepage_url(url: str) -> str:
     raw = (url or "").strip()
     if not raw:
         return ""
+    if any(ord(c) < 32 or ord(c) == 127 or c.isspace() for c in raw):
+        return ""
     lower = raw.lower()
-    if raw.startswith("/") and not raw.startswith("//"):
+    if raw.startswith("/") and not raw.startswith("//") and not raw.startswith("/\\"):
         return raw
     if lower.startswith("https://") or lower.startswith("http://") or lower.startswith("mailto:"):
         return raw
@@ -1010,7 +1011,7 @@ def sanitize_homepage_url(url: str) -> str:
 
 
 _HP_MD_LINK_RE = re.compile(r"\[([^\[\]]+)\]\(([^()\s]+)\)")
-_HP_BARE_URL_RE = re.compile(r"(?<!href=&quot;)(https?://[^\s<>&]+)")
+_HP_BARE_URL_RE = re.compile(r"(https?://(?:(?!&(?:quot|#x27|lt|gt);)[^\s<>\[\]])+)")
 _HP_BOLD_RE = re.compile(r"\*\*([^\s*](?:.*?[^\s*])?)\*\*")
 _HP_ITALIC_RE = re.compile(r"(?<!\*)\*([^\s*](?:.*?[^\s*])?)\*(?!\*)")
 
@@ -1030,6 +1031,7 @@ def render_homepage_text(raw: str):
 
     paragraphs = re.split(r"\n{2,}", normalized)
     rendered_paragraphs = []
+    nonce = secrets.token_hex(6)
 
     for para in paragraphs:
         escaped = escape(para.strip())
@@ -1038,7 +1040,7 @@ def render_homepage_text(raw: str):
         def _store(html: str) -> str:
             idx = len(placeholders)
             placeholders.append(html)
-            return f"\x00HPLINK{idx}\x00"
+            return f"@@HPLINK_{nonce}_{idx}@@"
 
         def _replace_md_link(match):
             label = match.group(1)
@@ -1054,7 +1056,9 @@ def render_homepage_text(raw: str):
         def _replace_bare_url(match):
             url = match.group(1)
             trailing = ""
-            while url and url[-1] in ".,;:!?)":
+            while url and url[-1] in ".,;:!?)']":
+                if url[-1] == ")" and url.count("(") >= url.count(")"):
+                    break
                 trailing = url[-1] + trailing
                 url = url[:-1]
             safe_url = sanitize_homepage_url(url.replace("&amp;", "&"))
@@ -1070,7 +1074,7 @@ def render_homepage_text(raw: str):
         escaped = escaped.replace("\n", "<br>")
 
         for idx, html in enumerate(placeholders):
-            escaped = escaped.replace(f"\x00HPLINK{idx}\x00", html)
+            escaped = escaped.replace(f"@@HPLINK_{nonce}_{idx}@@", html)
 
         rendered_paragraphs.append(f"<p>{escaped}</p>")
 

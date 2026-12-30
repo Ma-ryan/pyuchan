@@ -5,6 +5,7 @@ from django import forms
 from django.contrib import admin, messages
 from django.contrib.admin.widgets import FilteredSelectMultiple
 from django.core.exceptions import PermissionDenied, ValidationError
+from django.core.files.uploadedfile import UploadedFile
 from django.shortcuts import redirect, render
 from django.urls import reverse
 from django.utils import timezone
@@ -12,6 +13,7 @@ from django.utils.html import format_html, format_html_join
 from django.db import transaction
 from django.db.models import F, Q
 from django.db.models.functions import Greatest
+from PIL import Image
 
 from .conf import (
     ALLOWED_EXTENSIONS,
@@ -20,6 +22,7 @@ from .conf import (
     MAX_BAN_DURATION_DAYS,
     MAX_FILE_SIZE,
 )
+from .jxl import validate_jxl_before_decode
 from .models import (
     AuditLog,
     Ban,
@@ -40,6 +43,7 @@ from .services import (
     get_scoped_board_ids,
     log_staff_action,
     move_thread_to_board,
+    sanitize_homepage_url,
     user_can_issue_global_ban,
 )
 
@@ -116,8 +120,26 @@ class AuditLogAdmin(admin.ModelAdmin):
         return False
 
 
+class WordFilterAdminForm(forms.ModelForm):
+    class Meta:
+        model = WordFilter
+        fields = '__all__'
+
+    def clean(self):
+        cleaned = super().clean()
+        pattern = cleaned.get('pattern') or ''
+        match_type = cleaned.get('match_type')
+        if match_type == 'regex' and pattern:
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                self.add_error('pattern', f"Invalid regular expression: {exc}")
+        return cleaned
+
+
 @admin.register(WordFilter)
 class WordFilterAdmin(admin.ModelAdmin):
+    form = WordFilterAdminForm
     list_display = ('scope_label', 'pattern', 'replacement', 'match_type', 'action', 'reason', 'is_active', 'created_at')
     list_filter = ('board', 'action', 'match_type', 'is_active')
     search_fields = ('pattern', 'replacement', 'reason')
@@ -141,6 +163,45 @@ class WordFilterAdmin(admin.ModelAdmin):
             if scoped_ids is not None:
                 kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            op = obj.posts.filter(is_op=True).first()
+            p_num = op.post_num if op else None
+            p_ip = op.ip_hash if op else ""
+            p_board = obj.board
+            t_id = obj.id
+            for rep in obj.posts.all():
+                delete_post_media(rep)
+            obj.delete()
+            log_staff_action(
+                staff_user=request.user,
+                action='delete_thread',
+                board=p_board,
+                details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin",
+                post_num=p_num,
+                ip_hash=p_ip,
+            )
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            for thread in queryset.select_related('board'):
+                op = thread.posts.filter(is_op=True).first()
+                p_num = op.post_num if op else None
+                p_ip = op.ip_hash if op else ""
+                p_board = thread.board
+                t_id = thread.id
+                for rep in thread.posts.all():
+                    delete_post_media(rep)
+                thread.delete()
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_thread',
+                    board=p_board,
+                    details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin bulk delete",
+                    post_num=p_num,
+                    ip_hash=p_ip,
+                )
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
@@ -176,6 +237,23 @@ class BannedFileAdmin(admin.ModelAdmin):
         return f"{obj.file_hash[:16]}..."
     file_hash_short.short_description = "File Hash (SHA-256)"
 
+    def has_change_permission(self, request, obj=None):
+        # BannedFile records are site-wide; board-scoped moderators cannot edit them.
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_change_permission(request, obj)
+
+    def has_delete_permission(self, request, obj=None):
+        # Board-scoped moderators cannot remove site-wide file blacklists.
+        if get_scoped_board_ids(request.user) is not None:
+            return False
+        return super().has_delete_permission(request, obj)
+
+    def save_model(self, request, obj, form, change):
+        if not change and not obj.staff_user_id:
+            obj.staff_user = request.user
+        super().save_model(request, obj, form, change)
+
 
 @admin.register(Report)
 class ReportAdmin(admin.ModelAdmin):
@@ -185,12 +263,31 @@ class ReportAdmin(admin.ModelAdmin):
     actions = ['clear_reports', 'delete_reported_posts']
     list_select_related = ('board', 'post')
 
+    def has_add_permission(self, request):
+        return False
+
     def get_queryset(self, request):
         qs = super().get_queryset(request)
         scoped_ids = get_scoped_board_ids(request.user)
         if scoped_ids is not None:
             return qs.filter(board_id__in=scoped_ids)
         return qs
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            if db_field.name == 'board':
+                kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
+            elif db_field.name == 'post':
+                kwargs['queryset'] = Post.objects.filter(board_id__in=scoped_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def save_model(self, request, obj, form, change):
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            if obj.board_id not in scoped_ids or (obj.post_id and obj.post.board_id not in scoped_ids):
+                raise PermissionDenied("Board-scoped moderators can only manage reports on their assigned boards.")
+        super().save_model(request, obj, form, change)
 
     def board_link(self, obj):
         return f"/{obj.board.uri}/"
@@ -617,7 +714,9 @@ class PostInline(admin.TabularInline):
     extra = 0
     readonly_fields = ('post_num', 'name', 'tripcode', 'ip_hash', 'created_at', 'thumbnail_preview')
     fields = ('post_num', 'name', 'tripcode', 'content', 'ip_hash', 'thumbnail_preview', 'created_at')
-    can_delete = True
+    # Disable inline deletion so post_count, media cleanup, and audit logs
+    # always flow through PostAdmin / ThreadAdmin delete hooks.
+    can_delete = False
     show_change_link = True
 
     def thumbnail_preview(self, instance):
@@ -656,6 +755,45 @@ class ThreadAdmin(admin.ModelAdmin):
             if scoped_ids is not None:
                 kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            op = obj.posts.filter(is_op=True).first()
+            p_num = op.post_num if op else None
+            p_ip = op.ip_hash if op else ""
+            p_board = obj.board
+            t_id = obj.id
+            for rep in obj.posts.all():
+                delete_post_media(rep)
+            obj.delete()
+            log_staff_action(
+                staff_user=request.user,
+                action='delete_thread',
+                board=p_board,
+                details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin",
+                post_num=p_num,
+                ip_hash=p_ip,
+            )
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            for thread in queryset.select_related('board'):
+                op = thread.posts.filter(is_op=True).first()
+                p_num = op.post_num if op else None
+                p_ip = op.ip_hash if op else ""
+                p_board = thread.board
+                t_id = thread.id
+                for rep in thread.posts.all():
+                    delete_post_media(rep)
+                thread.delete()
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_thread',
+                    board=p_board,
+                    details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin bulk delete",
+                    post_num=p_num,
+                    ip_hash=p_ip,
+                )
 
     @admin.action(description="Toggle sticky status", permissions=['change'])
     def toggle_sticky(self, request, queryset):
@@ -914,6 +1052,45 @@ class BanAdmin(admin.ModelAdmin):
                 kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
 
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            op = obj.posts.filter(is_op=True).first()
+            p_num = op.post_num if op else None
+            p_ip = op.ip_hash if op else ""
+            p_board = obj.board
+            t_id = obj.id
+            for rep in obj.posts.all():
+                delete_post_media(rep)
+            obj.delete()
+            log_staff_action(
+                staff_user=request.user,
+                action='delete_thread',
+                board=p_board,
+                details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin",
+                post_num=p_num,
+                ip_hash=p_ip,
+            )
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            for thread in queryset.select_related('board'):
+                op = thread.posts.filter(is_op=True).first()
+                p_num = op.post_num if op else None
+                p_ip = op.ip_hash if op else ""
+                p_board = thread.board
+                t_id = thread.id
+                for rep in thread.posts.all():
+                    delete_post_media(rep)
+                thread.delete()
+                log_staff_action(
+                    staff_user=request.user,
+                    action='delete_thread',
+                    board=p_board,
+                    details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin bulk delete",
+                    post_num=p_num,
+                    ip_hash=p_ip,
+                )
+
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
         scoped_ids = get_scoped_board_ids(request.user)
@@ -1108,7 +1285,25 @@ class HomepageConfigForm(forms.ModelForm):
 
     def clean_site_logo(self):
         logo = self.cleaned_data.get('site_logo')
-        if logo and hasattr(logo, 'name'):
+        if logo and isinstance(logo, UploadedFile):
+            ext = os.path.splitext(logo.name)[1].lower()
+            if ext not in ALLOWED_IMAGE_EXTENSIONS:
+                raise ValidationError(
+                    f"Unsupported logo image format '{ext}'. Allowed: {', '.join(ALLOWED_IMAGE_EXTENSIONS)}"
+                )
+            if ext == '.jxl':
+                try:
+                    validate_jxl_before_decode(logo, Image.MAX_IMAGE_PIXELS)
+                    logo.seek(0)
+                except ValueError as exc:
+                    raise ValidationError(str(exc))
+            try:
+                with Image.open(logo) as img:
+                    img.verify()
+                logo.seek(0)
+            except Exception:
+                raise ValidationError("The uploaded logo is not a valid or supported image.")
+        elif logo and hasattr(logo, 'name'):
             ext = os.path.splitext(logo.name)[1].lower()
             if ext not in ALLOWED_IMAGE_EXTENSIONS:
                 raise ValidationError(
@@ -1130,12 +1325,10 @@ class HomepageLinkForm(forms.ModelForm):
         url = (self.cleaned_data.get('url') or '').strip()
         if not url:
             raise ValidationError("URL is required.")
-        lower = url.lower()
-        is_safe_relative = url.startswith('/') and not url.startswith('//')
-        is_safe_http = lower.startswith('https://') or lower.startswith('http://')
-        if not (is_safe_relative or is_safe_http):
+        safe = sanitize_homepage_url(url)
+        if not safe or safe.lower().startswith('mailto:'):
             raise ValidationError("URL must be a relative path starting with '/' or an http(s):// URL.")
-        return url
+        return safe
 
 
 class HomepageBoxInline(admin.StackedInline):

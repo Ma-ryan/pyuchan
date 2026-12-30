@@ -33,7 +33,7 @@
 {% if error_msg %}
     <div style="color: #af0a0f; font-weight: bold; margin: 10px 0;">{{ error_msg }}</div>
 {% elif query %}
-    <div style="font-size: 9pt; color: #555; margin: 8px 0 12px 0;">
+    <div style="font-size: 9pt; color: var(--file-info-color); margin: 8px 0 12px 0;">
         Found <strong>{{ total_count }}</strong> matching post{{ total_count|pluralize }} for "<strong>{{ query }}</strong>".
     </div>
 
@@ -78,7 +78,7 @@
             </div>
         </div>
     {% empty %}
-        <p style="padding: 10px 0; color: #666;">No posts matched your search.</p>
+        <p style="padding: 10px 0; color: var(--file-info-color);">No posts matched your search.</p>
     {% endfor %}
 
     {% if page_obj and page_obj.paginator.num_pages > 1 %}

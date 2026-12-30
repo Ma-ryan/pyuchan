@@ -183,7 +183,7 @@ def validate_jxl_before_decode(source, max_pixels: int) -> tuple[int, int]:
     return width, height
 
 
-def strip_jxl_metadata(raw_data: bytes, max_pixels: int) -> bytes:
+def strip_jxl_metadata(raw_data: bytes, max_pixels: int, max_boxes: int = 4096) -> bytes:
     """
     Losslessly strips EXIF/XMP/JUMBF/JPEG-reconstruction metadata boxes from
     JPEG XL files without re-encoding image pixels:
@@ -204,8 +204,12 @@ def strip_jxl_metadata(raw_data: bytes, max_pixels: int) -> bytes:
     has_codestream = False
     pos = 0
     total = len(raw_data)
+    boxes_seen = 0
 
     while pos < total:
+        boxes_seen += 1
+        if boxes_seen > max_boxes:
+            raise ValueError("JPEG XL container contains too many boxes.")
         if pos + 8 > total:
             raise ValueError("Malformed JPEG XL container box header.")
         box_size, box_type = struct.unpack(">I4s", raw_data[pos:pos + 8])

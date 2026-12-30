@@ -36,13 +36,13 @@
     </thead>
     <tbody>
         {% for row in archive_rows %}
-            <tr style="border-bottom: 1px solid var(--reply-border); background: {% cycle 'transparent' 'rgba(214, 218, 240, 0.4)' %};">
+            <tr style="border-bottom: 1px solid var(--reply-border); background: {% cycle 'transparent' 'var(--reply-bg)' %};">
                 <td style="padding: 6px 4px;">
                     <a href="{% url 'board:thread' board.uri row.thread.id %}">No. {{ row.op.post_num }}</a>
                 </td>
                 <td style="padding: 6px 4px;">
                     {% if row.op.subject %}<strong>{{ row.op.subject }}</strong> - {% endif %}
-                    <span style="color: #444;">{{ row.snippet }}</span>
+                    <span style="color: var(--file-info-color);">{{ row.snippet }}</span>
                 </td>
                 <td style="padding: 6px 4px; text-align: center;">{{ row.reply_count }}</td>
                 <td style="padding: 6px 4px; text-align: center;">{{ row.image_count }}</td>
@@ -52,7 +52,7 @@
             </tr>
         {% empty %}
             <tr>
-                <td colspan="5" style="text-align: center; padding: 20px; color: #666;">
+                <td colspan="5" style="text-align: center; padding: 20px; color: var(--file-info-color);">
                     No threads are currently in the archive.
                 </td>
             </tr>

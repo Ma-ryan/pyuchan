@@ -22,14 +22,19 @@ from PIL import Image
 from board.admin import (
     BanAdmin,
     BanAppealAdmin,
+    BannedFileAdmin,
     BoardAdmin,
     BoardAdminForm,
     BoardCategoryAdmin,
     HomepageConfigAdmin,
+    HomepageConfigForm,
+    HomepageLinkForm,
     PostAdmin,
+    PostInline,
     ReportAdmin,
     ThreadAdmin,
     WordFilterAdmin,
+    WordFilterAdminForm,
     move_thread_admin_action,
 )
 from board.captcha import generate_captcha_challenge
@@ -40,6 +45,7 @@ from board.models import (
     AuditLog,
     Ban,
     BanAppeal,
+    BannedFile,
     Board,
     BoardCategory,
     HomepageBox,
@@ -2048,3 +2054,215 @@ class PyuchanSecurityAndBugTests(TestCase):
         r_k_buri = self.client.get(reverse("board:index", args=[kboard.uri]))
         self.assertContains(r_k_buri, "burichan.css")
         self.assertContains(r_k_buri, 'var defaultLook = "burichan"')
+
+    # --- 19. Post-Audit Hardening & Regression Tests ---
+
+    def test_audit_admin_scoping_thread_cleanup_regex_and_logo_validation(self):
+        """BannedFileAdmin/ReportAdmin scoping, ThreadAdmin media+audit cleanup, WordFilter regex, and logo/URL checks."""
+        scoped_mod = User.objects.create_user(username="audit_scoped_mod", password="pw", is_staff=True)
+        for model in (BannedFile, Report, Thread, Post, WordFilter):
+            ct = ContentType.objects.get_for_model(model)
+            for action in ("view", "add", "change", "delete"):
+                scoped_mod.user_permissions.add(
+                    Permission.objects.get(content_type=ct, codename=f"{action}_{model._meta.model_name}")
+                )
+        self.board_a.moderators.add(scoped_mod)
+
+        site = AdminSite()
+        req = self.rf.post("/admin/")
+        req.user = scoped_mod
+
+        # 1. Board-scoped mods cannot edit or delete global BannedFile entries
+        bfa = BannedFileAdmin(BannedFile, site)
+        bf = BannedFile.objects.create(file_hash="a" * 64, reason="global ban")
+        self.assertFalse(bfa.has_change_permission(req, bf))
+        self.assertFalse(bfa.has_delete_permission(req, bf))
+
+        # 2. ReportAdmin disables add and blocks cross-board save for scoped mods
+        ra = ReportAdmin(Report, site)
+        self.assertFalse(ra.has_add_permission(req))
+        tb = Thread.objects.create(board=self.board_b, post_count=1)
+        pb = Post.objects.create(board=self.board_b, thread=tb, post_num=1, is_op=True, content="b post", ip_hash="h")
+        with self.assertRaises(PermissionDenied):
+            ra.save_model(req, Report(board=self.board_b, post=pb, ip_hash="h", reason="x"), None, False)
+
+        # 3. PostInline disables inline deletion; ThreadAdmin.delete_model cleans media + writes AuditLog
+        self.assertFalse(PostInline.can_delete)
+        admin_user = User.objects.create_superuser(username="audit_su", email="a@b.c", password="pw")
+        req_su = self.rf.post("/admin/")
+        req_su.user = admin_user
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media):
+                with patch("board.services.check_ip_reputation"):
+                    png = SimpleUploadedFile("tclean.png", _make_png_bytes(14, 14), content_type="image/png")
+                    p_media = create_post(board_id=self.board_a.id, content="with pic", file=png, ip="198.51.100.220")
+                img_path = p_media.image.path
+                self.assertTrue(os.path.isfile(img_path))
+                ta = ThreadAdmin(Thread, site)
+                with self.captureOnCommitCallbacks(execute=True):
+                    ta.delete_model(req_su, p_media.thread)
+                self.assertFalse(os.path.isfile(img_path))
+                self.assertTrue(AuditLog.objects.filter(action="delete_thread", board=self.board_a).exists())
+
+        # 4. WordFilterAdminForm rejects invalid regex patterns
+        bad_wf = WordFilterAdminForm(data={
+            "pattern": "[unclosed(",
+            "replacement": "x",
+            "match_type": "regex",
+            "action": "reject",
+            "reason": "test",
+            "is_active": True,
+        })
+        self.assertFalse(bad_wf.is_valid())
+        self.assertIn("pattern", bad_wf.errors)
+
+        # 5. HomepageConfigForm.clean_site_logo rejects corrupt bytes disguised as .png
+        fake_logo = SimpleUploadedFile("fake.png", b"<html>not an image</html>", content_type="image/png")
+        cfg = HomepageConfig.get_solo()
+        cfg_form = HomepageConfigForm(
+            instance=cfg,
+            data={
+                "homepage_mode": "builtin",
+                "site_title": "pyuchan",
+                "intro_title": "Intro",
+                "boards_box_title": "Boards",
+                "popular_threads_title": "Popular",
+                "popular_threads_count": 8,
+                "stats_box_title": "Stats",
+            },
+            files={"site_logo": fake_logo},
+        )
+        self.assertFalse(cfg_form.is_valid())
+        self.assertIn("site_logo", cfg_form.errors)
+
+        # 6. HomepageLinkForm and sanitize_homepage_url reject /\evil.com and control chars
+        from board.services import render_homepage_text, sanitize_homepage_url
+        self.assertEqual(sanitize_homepage_url("/\\evil.com"), "")
+        self.assertEqual(sanitize_homepage_url("/ok\nnewline"), "")
+        bad_link_form = HomepageLinkForm(data={"config": cfg.pk, "label": "Bad", "url": "/\\evil.com", "order": 0, "is_enabled": True})
+        self.assertFalse(bad_link_form.is_valid())
+
+        # Bare URLs with query parameters are preserved in full (not truncated at &amp;)
+        rendered = str(render_homepage_text("See https://example.com/search?a=1&b=2 and \x00HPLINK0\x00"))
+        self.assertIn('href="https://example.com/search?a=1&amp;b=2"', rendered)
+        self.assertIn("\x00HPLINK0\x00", rendered)
+
+    def test_audit_lossless_png_apng_gif_stripping_and_container_dos_caps(self):
+        """Lossless PNG/APNG and GIF metadata stripping plus container DoS limits."""
+        from PIL import PngImagePlugin
+        from board.image_meta import (
+            strip_gif_metadata,
+            strip_jpeg_metadata,
+            strip_png_metadata,
+            strip_webp_metadata,
+        )
+        from board.jxl import strip_jxl_metadata
+
+        # 1. APNG with tEXt & eXIf chunks -> metadata stripped, animation frames preserved losslessly
+        f1 = Image.new("RGB", (12, 12), (255, 0, 0))
+        f2 = Image.new("RGB", (12, 12), (0, 255, 0))
+        pnginfo = PngImagePlugin.PngInfo()
+        pnginfo.add_text("Author", "SecretAPNGAuthor")
+        apng_buf = io.BytesIO()
+        f1.save(apng_buf, format="PNG", save_all=True, append_images=[f2], duration=100, pnginfo=pnginfo)
+        raw_apng = apng_buf.getvalue()
+        self.assertIn(b"SecretAPNGAuthor", raw_apng)
+
+        clean_apng = strip_png_metadata(raw_apng)
+        self.assertNotIn(b"SecretAPNGAuthor", clean_apng)
+        with Image.open(io.BytesIO(clean_apng)) as im:
+            self.assertTrue(getattr(im, "is_animated", False))
+            self.assertEqual(im.n_frames, 2)
+
+        # 2. Animated GIF with Comment + XMP extension -> metadata stripped, animation + loop preserved
+        gif_buf = io.BytesIO()
+        f1.save(gif_buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0, comment=b"SecretGIFComment")
+        raw_gif = gif_buf.getvalue()
+        # Inject an XMP Application Extension right before the trailer byte
+        xmp_block = b"\x21\xff\x0bXMP DataXMP\x09SecretXMP\x00"
+        raw_gif_with_xmp = raw_gif[:-1] + xmp_block + b"\x3b"
+        self.assertIn(b"SecretGIFComment", raw_gif_with_xmp)
+        self.assertIn(b"SecretXMP", raw_gif_with_xmp)
+
+        clean_gif = strip_gif_metadata(raw_gif_with_xmp)
+        self.assertNotIn(b"SecretGIFComment", clean_gif)
+        self.assertNotIn(b"SecretXMP", clean_gif)
+        self.assertIn(b"NETSCAPE2.0", clean_gif)
+        with Image.open(io.BytesIO(clean_gif)) as gim:
+            self.assertTrue(getattr(gim, "is_animated", False))
+            self.assertEqual(gim.n_frames, 2)
+
+        # 3. Pathological containers with > 4096 chunks/boxes/segments are rejected cleanly
+        bad_png = b"\x89PNG\r\n\x1a\n" + (b"\x00\x00\x00\x00tEXt\x00\x00\x00\x00" * 4100)
+        with self.assertRaises(ValueError):
+            strip_png_metadata(bad_png)
+
+        bad_webp_body = b"JUNK\x00\x00\x00\x00" * 4100
+        bad_webp = b"RIFF" + (len(bad_webp_body) + 4).to_bytes(4, "little") + b"WEBP" + bad_webp_body
+        with self.assertRaises(ValueError):
+            strip_webp_metadata(bad_webp)
+
+        bad_jpeg = b"\xff\xd8" + (b"\xff\xe3\x00\x02" * 4100) + b"\xff\xd9"
+        with self.assertRaises(ValueError):
+            strip_jpeg_metadata(bad_jpeg)
+
+        bad_gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00" + (b"\x21\xfe\x00" * 4100) + b"\x3b"
+        with self.assertRaises(ValueError):
+            strip_gif_metadata(bad_gif)
+
+        jxl_sample = _make_jxl_bytes(width=16, height=16, with_exif=True)
+        with self.assertRaises(ValueError):
+            strip_jxl_metadata(jxl_sample, max_pixels=64_000_000, max_boxes=1)
+
+    def test_audit_unicode_digits_capcode_defense_and_template_hardening(self):
+        """Unicode digits do not trigger 500s, capcodes require is_staff in service, and templates localize cleanly."""
+        su = User.objects.create_superuser(username="audit_su2", email="s@b.c", password="pw")
+        self.client.force_login(su)
+
+        # Non-ASCII Unicode superscript digit returns 404 instead of 500
+        r_notice = self.client.post(
+            reverse("board:mod_notice", args=[self.board_a.uri]),
+            {"post_id": "\u00b2", "notice_text": "test"},
+        )
+        self.assertEqual(r_notice.status_code, 404)
+
+        r_ban = self.client.post(
+            reverse("board:mod_ban", args=[self.board_a.uri]),
+            {"post_id": "\u00b2", "reason": "test"},
+        )
+        self.assertEqual(r_ban.status_code, 404)
+
+        # Defense-in-depth: create_post strips capcode when is_staff=False
+        with patch("board.services.check_ip_reputation"):
+            p = create_post(
+                board_id=self.board_a.id,
+                content="normal user trying capcode",
+                capcode="admin",
+                is_staff=False,
+                ip="198.51.100.221",
+            )
+        self.assertEqual(p.capcode, "none")
+
+        # ?quote=² is ignored rather than pre-filling >>²
+        r_q = self.client.get(f"{reverse('board:thread', args=[self.board_a.uri, p.thread_id])}?quote=\u00b2")
+        self.assertEqual(r_q.status_code, 200)
+        self.assertNotContains(r_q, "&gt;&gt;\u00b2")
+
+        # banned.html uses post_date for localized timestamps; archive.html uses theme variables
+        ban = Ban.objects.create(board=self.board_a, ip_hash=hash_ip("198.51.100.222"), reason="Audit test")
+        r_banned = self.client.post(
+            reverse("board:index", args=[self.board_a.uri]),
+            {"content": "banned post"},
+            REMOTE_ADDR="198.51.100.222",
+        )
+        # Note: captcha might fail first if required, so test submit_ban_appeal response directly
+        r_appeal = self.client.post(
+            reverse("board:submit_ban_appeal", args=[ban.id]),
+            {"appeal_message": "Please review my ban."},
+            REMOTE_ADDR="198.51.100.222",
+        )
+        self.assertEqual(r_appeal.status_code, 200)
+        self.assertContains(r_appeal, 'class="post-date" data-utc=')
+
+        r_arch = self.client.get(reverse("board:archive", args=[self.board_a.uri]))
+        self.assertNotContains(r_arch, "rgba(214, 218, 240, 0.4)")

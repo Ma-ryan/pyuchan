@@ -7,9 +7,10 @@ from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.views.decorators.http import require_GET
 
-from .conf import MAX_BODY_LENGTH, MAX_FILE_SIZE, THREADS_PER_PAGE
 from .models import Board, Post, Thread
 from .parser import build_quote_resolver_map, parse_post_content
+
+MAX_API_CATALOG_THREADS = 500
 
 
 def _api_response(data, *, safe: bool = True, max_age: int = 10) -> JsonResponse:
@@ -128,6 +129,11 @@ def api_boards(request):
 def api_catalog(request, uri):
     board = get_object_or_404(Board, uri=uri)
     per_page = board.effective_threads_per_page
+    limit = (
+        min(board.max_pages * per_page, 1000)
+        if board.max_pages > 0
+        else MAX_API_CATALOG_THREADS
+    )
     threads = list(
         Thread.objects.filter(board=board, is_archived=False)
         .select_related("board")
@@ -137,11 +143,8 @@ def api_catalog(request, uri):
                 filter=Q(posts__is_op=False, posts__image__isnull=False) & ~Q(posts__image=""),
             )
         )
-        .order_by("-is_sticky", "-last_bumped")
+        .order_by("-is_sticky", "-last_bumped")[:limit]
     )
-
-    if board.max_pages > 0:
-        threads = threads[: board.max_pages * per_page]
 
     thread_ids = [t.id for t in threads]
     op_map = {
@@ -187,12 +190,15 @@ def api_catalog(request, uri):
 def api_threads(request, uri):
     board = get_object_or_404(Board, uri=uri)
     per_page = board.effective_threads_per_page
+    limit = (
+        min(board.max_pages * per_page, 1000)
+        if board.max_pages > 0
+        else MAX_API_CATALOG_THREADS
+    )
     threads = list(
         Thread.objects.filter(board=board, is_archived=False)
-        .order_by("-is_sticky", "-last_bumped")
+        .order_by("-is_sticky", "-last_bumped")[:limit]
     )
-    if board.max_pages > 0:
-        threads = threads[: board.max_pages * per_page]
 
     thread_ids = [t.id for t in threads]
     op_nums = dict(
