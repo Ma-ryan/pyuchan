@@ -18,37 +18,42 @@ A lightweight, modern, and authentic imageboard engine written in Python 3 and D
    - [6. Nginx Web Server Configuration](#6-nginx-web-server-configuration)
    - [7. Periodic Maintenance & Cron Jobs](#7-periodic-maintenance--cron-jobs)
 5. [Docker Compose Deployment](#docker-compose-deployment)
-6. [Wakarimasen Migration](#wakarimasen-migration)
-7. [License](#license)
+6. [Read-Only JSON API](#read-only-json-api)
+7. [Wakarimasen Migration](#wakarimasen-migration)
+8. [License](#license)
 
 ---
 
 ## Features
 
-- **Classic Styling:** Faithful Yotsuba (Futaba) and Yotsuba B (Burichan) colour schemes with instant, cookie-persisted client-side theme switching.
-- **Asynchronous Media Pipeline:** Low-latency response times with background media handling powered by Huey. Generates lightweight WebP thumbnails and extracts video dimensions using Pillow and FFmpeg.
-- **Multi-Format Upload Support:** Supports images (`.jpg`, `.png`, `.gif`, `.webp`, `.jxl`), videos (`.webm`, `.mp4`), audio (`.mp3`, `.ogg`, `.flac`, `.wav`), and archives (`.zip`, `.7z`, `.tar.gz`) with custom filetype iconography.
+- **Classic Styling & Themes:** Faithful Yotsuba B (Burichan, default), Yotsuba (Futaba), and Tomorrow (Dark) colour schemes with instant, cookie-persisted, cross-frame theme switching and optional per-board default themes.
+- **Customizable Homepage & Frames Mode:**
+  - Classic multi-box front page with admin-configurable site title (applied to browser tabs site-wide), optional custom logo, custom board category segments & columns, Popular Threads grid, and privacy-preserving stats (with per-table and per-stat omit toggles in `/admin/`, plus custom extra boxes and footer tabs).
+  - Optional classic left-sidebar **Frames Mode** (`/frames/`) with resizable splitter, `[Show Directories]`, `[Show Worksafe Only]`, collapsible categories, and live style syncing.
+  - Can be disabled entirely in `/admin/` to serve a custom `index.html` at the project root or redirect directly to the first board.
+- **Per-Board Settings & Rules:**
+  - Global defaults with optional per-board overrides in `/admin/`: custom rules (shown both in a collapsible under-form blotter and at `/<uri>/rules/`), pinned board announcements, custom anonymous name, forced anonymity, text-only boards, optional file on OP, spoiler toggle, allowed file categories or custom extension allowlists, max file size, max comment length, threads per page, bump limit (`0` = no bump limit), max pages (`0` = immortal threads), max thread posts, archiving & retention, cooldowns, CAPTCHA on thread/reply, and board-scoped word filters.
+- **Asynchronous Lossless Media Pipeline:**
+  - Background thumbnail generation and media probing powered by Huey (SQLite for local dev, Redis via `DJANGO_HUEY_REDIS_URL` in production) plus `manage.py regenerate_thumbnails` for backfills.
+  - Multi-format support: images (`.jpg`, `.png`, `.gif`, `.webp`, `.jxl`), videos (`.webm`, `.mp4` with duration display and loop toggle), inline HTML5 audio playback (`.mp3`, `.ogg`, `.opus`, `.flac`, `.wav`, `.m4a`, `.aac`) + tracker modules, archives (`.zip`, `.rar`, `.7z`, `.tar`, `.gz`, `.bz2`, `.xz`, `.lzh`), and documents (`.pdf`, `.txt`, `.torrent`) with custom filetype icons.
+  - **Lossless EXIF/metadata stripping** for JPEG, WebP, PNG, and JPEG XL (`.jxl`) without lossy re-encoding.
+- **Modern Usability:**
+  - AJAX Quick Reply window (draggable, no full-page reload on replies) with selection quoting and automatic CAPTCHA refresh.
+  - Inline image/video expansion, inline audio players, and inline thread preview expansion on board index pages.
+  - Live thread auto-updater with dynamic backlink injection, unread reply count in the browser tab title, and optional desktop notifications.
+  - Client-side thread hiding, persistent Thread Watcher, board-wide search (`/<uri>/search/`), paginated archives (`/<uri>/archive/`), and filterable catalog (`/<uri>/catalog/`).
+  - Rich post markup: greentext, `[spoiler]`, `[code]`, `**bold**`, `*italic*`, auto-linked URLs, `mailto:`/`sage` email handling, and local + cross-board reverse backlinks (`>>123`, `>>>/board/123`).
 - **Security & Anti-Abuse:**
   - Distorted, unpadded procedural CAPTCHA backed by atomic, one-time cache tokens.
-  - Hardened IP extraction relying strictly on `REMOTE_ADDR` to prevent `X-Forwarded-For` spoofing.
-  - Active Tor exit node detection (via Tor DNSEL) and multi-provider DNSBL query checking.
-  - Synchronous image header validation (`Image.verify()`) to prevent polyglots and HTML-in-image attacks.
-  - Decompression bomb mitigation capping image processing at 64 megapixels.
-  - Protocol-sandboxed FFmpeg invocation (`-protocol_whitelist file`) with execution timeouts.
-  - Deletion password brute-force limiting and CPU exhaustion protection against PBKDF2 flooding.
-  - Honeypot form inputs to trap automated spam bots.
-- **Modern Usability:**
-  - Draggable, persistent Quick Reply (QR) window with selection quoting.
-  - Inline one-click image and video expansion without breaking table layouts.
-  - Reverse backlinks (`>>123`) with asynchronous hover previews for local and cross-board posts.
-  - Live thread auto-updater with countdown timer and optional desktop notifications.
-  - Expandable catalog view with search filters and size toggles.
-- **Staff Controls:**
-  - Authenticated capcodes (`## Admin` / `## Mod`).
+  - Hardened trusted-proxy IP extraction (`TRUSTED_PROXIES`, `CLIENT_IP_HEADER`) to prevent `X-Forwarded-For` spoofing.
+  - Active Tor exit node blocking (DNSEL + `sync_tor_exits` cache) and multi-provider DNSBL checks.
+  - Synchronous image/magic-byte validation (`Image.verify()`, JPEG XL header checks, container/magic-byte inspection), 64 MP decompression bomb cap, protocol-sandboxed FFmpeg invocation (`-protocol_whitelist file`), deletion-password brute-force throttling, honeypot fields, and sandboxed `/media/` headers.
+- **Staff Controls & Moderation:**
+  - Authenticated capcodes (`## Admin` / `## Mod`) and board-scoped moderators (`Board.moderators`).
+  - Single-IP and privacy-preserving subnet range bans (`/24` IPv4, `/64` IPv6) with custom durations, public staff notices, and SHA-256 media blacklisting.
+  - Built-in ban appeals (`/appeal/<ban_id>/` reviewed in `/admin/`) and privacy-preserving public ban log (`/bans/`).
   - Thread moving between boards with automatic post number and quote remapping.
-  - Custom duration IP bans (hours, days, weeks, or permanent) with public staff warnings.
-  - SHA-256 media blacklisting to automatically block known prohibited uploads.
-  - Comprehensive, tamper-evident audit logs.
+  - Append-only, tamper-evident staff audit logs.
 
 ---
 
@@ -423,6 +428,21 @@ A self-contained `Dockerfile` and `compose.yaml` (PostgreSQL, Redis cache + Huey
    ```
 
 > **Production TLS:** When placing a TLS reverse proxy (Caddy, Nginx, Traefik, etc.) in front of the stack, set `DJANGO_USE_HTTPS=True`, `DJANGO_ALLOWED_HOSTS=example.com`, and `DJANGO_CSRF_TRUSTED_ORIGINS=https://example.com` in `.env`, and forward `X-Forwarded-Proto: https` and `X-Real-IP`.
+
+---
+
+## Read-Only JSON API
+
+pyuchan exposes a CORS-enabled, read-only JSON API (strictly omitting IP/subnet hashes, deletion passwords, and poster emails):
+
+| Endpoint | Description |
+| --- | --- |
+| `GET /boards.json` | Board directory with per-board effective limits, NSFW flag, and cooldowns |
+| `GET /<uri>/catalog.json` | Paginated catalog of active threads and OP summaries |
+| `GET /<uri>/threads.json` | Compact index of thread numbers, IDs, reply counts, and last-modified timestamps |
+| `GET /<uri>/<page>.json` | Single index page with OPs and preview replies |
+| `GET /<uri>/res/<thread_id>.json` | Full thread JSON with all posts |
+| `GET /<uri>/archive.json` | Recently archived thread IDs, OP numbers, and archive timestamps |
 
 ---
 
