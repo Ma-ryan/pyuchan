@@ -29,7 +29,7 @@
             {% if banner_url %}
                 <img src="{{ banner_url }}" alt="{{ board.title }}" style="max-height: 80px; display: block; margin: 0 auto 4px auto;">
             {% endif %}
-            /{{ board.uri }}/ &mdash; {{ board.title }}
+            /{{ board.uri }}/ &mdash; {{ board.title }}{% if board.staff_only %} <small style="color: #af0a0f;">[Staff Only]</small>{% endif %}
         </h1>
         {% if board.subtitle %}<div class="k-subtitle">{{ board.subtitle }}</div>{% endif %}
 

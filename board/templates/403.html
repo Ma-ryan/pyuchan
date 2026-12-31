@@ -10,8 +10,11 @@
 <hr>
 
 <div style="max-width: 560px; margin: 30px auto; background: var(--reply-bg); border: 1px solid var(--reply-border); padding: 16px; text-align: center;">
-    <p style="font-weight: bold; margin-top: 0; color: #af0a0f;">You do not have permission to access this resource.</p>
+    <p style="font-weight: bold; margin-top: 0; color: #af0a0f;">{{ error_message|default:"You do not have permission to access this resource." }}</p>
     <div style="margin-top: 14px;">
+        {% if show_staff_login and login_url %}
+            [<a href="{{ login_url }}">Staff Login</a>]
+        {% endif %}
         [<a href="/">Return Home</a>]
     </div>
 </div>

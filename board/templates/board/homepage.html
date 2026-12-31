@@ -133,7 +133,7 @@
                                    data-index-url="{% url 'board:index' b.uri %}"
                                    data-catalog-url="{% url 'board:catalog' b.uri %}"
                                    class="hp-board-link"
-                                   title="/{{ b.uri }}/ - {{ b.title }}{% if b.subtitle %} ({{ b.subtitle }}){% endif %}">{{ b.title }}{% if b.is_nsfw and not cat.is_nsfw %} <span class="hp-nsfw-tag">(NSFW)</span>{% endif %}</a>
+                                   title="/{{ b.uri }}/ - {{ b.title }}{% if b.subtitle %} ({{ b.subtitle }}){% endif %}">{{ b.title }}{% if b.staff_only %} <span class="hp-nsfw-tag">(Staff)</span>{% endif %}{% if b.is_nsfw and not cat.is_nsfw %} <span class="hp-nsfw-tag">(NSFW)</span>{% endif %}</a>
                             </li>
                             {% endfor %}
                         </ul>

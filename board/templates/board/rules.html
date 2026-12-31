@@ -50,6 +50,20 @@
                         <td>{{ board.get_layout_display }}</td>
                     </tr>
                     <tr>
+                        <th>Visibility &amp; Access</th>
+                        <td>
+                            {% if board.staff_only and board.is_hidden %}
+                                <strong style="color: #af0a0f;">Unlisted &amp; Staff Only</strong> (hidden from public lists; logged-in staff only)
+                            {% elif board.staff_only %}
+                                <strong style="color: #af0a0f;">Staff Only</strong> (accessible to logged-in staff only)
+                            {% elif board.is_hidden %}
+                                <strong>Unlisted</strong> (hidden from public lists; accessible by direct URL)
+                            {% else %}
+                                Public
+                            {% endif %}
+                        </td>
+                    </tr>
+                    <tr>
                         <th>Board Classification</th>
                         <td>{% if board.effective_is_nsfw %}<strong style="color: #af0a0f;">NSFW</strong>{% else %}Worksafe{% endif %}</td>
                     </tr>

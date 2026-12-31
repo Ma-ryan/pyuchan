@@ -12,7 +12,7 @@
             <img src="{{ banner_url }}" alt="Banner">
         </div>
     {% endif %}
-    <div class="board-title">/{{ board.uri }}/ - {{ board.title }}</div>
+    <div class="board-title">/{{ board.uri }}/ - {{ board.title }}{% if board.staff_only %} <span style="font-size: 11pt; color: #af0a0f;">[Staff Only]</span>{% endif %}</div>
 </div>
 
 {% if user.is_staff and can_mod_board and perms.board.change_thread %}
@@ -37,10 +37,8 @@
             <div style="font-weight: bold; margin-bottom: 6px;">Move Thread to Another Board</div>
             <p style="margin: 4px 0 8px 0;">Select target board:</p>
             <select name="target_board_uri" id="target_board_uri" style="margin-bottom: 12px;" required>
-                {% for b in all_boards %}
-                    {% if b.uri != board.uri %}
-                        <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}</option>
-                    {% endif %}
+                {% for b in move_target_boards %}
+                    <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}{% if b.staff_only %} [Staff]{% endif %}{% if b.is_hidden %} [Unlisted]{% endif %}</option>
                 {% endfor %}
             </select>
             <div>

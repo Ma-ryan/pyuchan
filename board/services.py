@@ -880,29 +880,37 @@ def create_post(
                     if target_posts:
                         post.mentions.add(*target_posts)
 
-                # Deduplicate, lowercase board URI, cap count, and batch-resolve cross-board mentions
-                raw_cross = re.findall(r"(?<!>)>>>/([a-zA-Z0-9_-]+)/(?:>>)?(\d{1,9})(?!\d)", content)
-                unique_cross = []
-                seen_cross = set()
-                for target_uri, target_pnum in raw_cross:
-                    key = (target_uri.lower(), int(target_pnum))
-                    if key not in seen_cross:
-                        seen_cross.add(key)
-                        unique_cross.append(key)
-                        if len(unique_cross) >= MAX_CROSS_MENTIONS_PER_POST:
-                            break
+                # Deduplicate, lowercase board URI, cap count, and batch-resolve cross-board mentions.
+                # Never create cross-board backlinks out of (or into) hidden/staff-only boards
+                # so private/unlisted board URIs can never leak onto public boards.
+                if not board.is_hidden and not board.staff_only:
+                    raw_cross = re.findall(r"(?<!>)>>>/([a-zA-Z0-9_-]+)/(?:>>)?(\d{1,9})(?!\d)", content)
+                    unique_cross = []
+                    seen_cross = set()
+                    for target_uri, target_pnum in raw_cross:
+                        key = (target_uri.lower(), int(target_pnum))
+                        if key not in seen_cross:
+                            seen_cross.add(key)
+                            unique_cross.append(key)
+                            if len(unique_cross) >= MAX_CROSS_MENTIONS_PER_POST:
+                                break
 
-                if unique_cross:
-                    grouped_cross = defaultdict(list)
-                    for b_uri, p_num in unique_cross:
-                        grouped_cross[b_uri].append(p_num)
-                    cross_targets = []
-                    for b_uri, p_nums in grouped_cross.items():
-                        cross_targets.extend(
-                            Post.objects.filter(board__uri=b_uri, post_num__in=p_nums)
-                        )
-                    if cross_targets:
-                        post.mentions.add(*cross_targets)
+                    if unique_cross:
+                        grouped_cross = defaultdict(list)
+                        for b_uri, p_num in unique_cross:
+                            grouped_cross[b_uri].append(p_num)
+                        cross_targets = []
+                        for b_uri, p_nums in grouped_cross.items():
+                            cross_targets.extend(
+                                Post.objects.filter(
+                                    board__uri=b_uri,
+                                    board__is_hidden=False,
+                                    board__staff_only=False,
+                                    post_num__in=p_nums,
+                                )
+                            )
+                        if cross_targets:
+                            post.mentions.add(*cross_targets)
 
             if file:
                 transaction.on_commit(lambda pid=post.id: process_post_media_task(pid))
@@ -972,14 +980,18 @@ def format_active_content_size(total_bytes: int) -> str:
 def get_homepage_stats(config: HomepageConfig) -> dict:
     """
     Computes only the homepage stats that are enabled in HomepageConfig.
+    Excludes hidden and staff-only boards so private/unlisted activity is never
+    exposed via public front-page counters.
     """
     stats = {}
     if not config.show_stats_box:
         return stats
 
+    public_boards = Board.objects.filter(is_hidden=False, staff_only=False)
+
     if config.show_stat_total_posts:
-        board_sum = Board.objects.aggregate(total=Sum("last_post_number"))["total"] or 0
-        post_count = Post.objects.count()
+        board_sum = public_boards.aggregate(total=Sum("last_post_number"))["total"] or 0
+        post_count = Post.objects.filter(board__is_hidden=False, board__staff_only=False).count()
         total_val = max(board_sum, post_count)
         stats["total_posts"] = total_val
         stats["total_posts_display"] = f"{total_val:,}"
@@ -990,7 +1002,11 @@ def get_homepage_stats(config: HomepageConfig) -> dict:
         stats["current_users_display"] = f"{users_val:,}"
 
     if config.show_stat_active_content:
-        total_bytes = Post.objects.aggregate(total=Sum("file_size"))["total"] or 0
+        total_bytes = (
+            Post.objects.filter(board__is_hidden=False, board__staff_only=False)
+            .aggregate(total=Sum("file_size"))["total"]
+            or 0
+        )
         stats["active_content"] = format_active_content_size(total_bytes)
 
     return stats

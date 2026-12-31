@@ -53,6 +53,7 @@ from .services import (
     delete_post_media,
     delete_post_or_file,
     get_homepage_stats,
+    get_scoped_board_ids,
     hash_ip,
     record_active_visitor,
     render_homepage_text,
@@ -161,6 +162,55 @@ def is_staff_check(user):
     return user.is_authenticated and user.is_staff
 
 
+def _check_board_access(request, board: Board, *, json_error: bool = False):
+    """
+    Enforces Board.staff_only access control. Returns a 403 response when the
+    requester is not an authenticated staff member, or None when access is allowed.
+    """
+    if board.user_can_access(request.user):
+        return None
+    is_ajax = json_error or request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    if is_ajax:
+        resp = JsonResponse({'ok': False, 'error': 'This board is restricted to logged-in staff.'}, status=403)
+    else:
+        login_url = f"{reverse('admin:login')}?{urlencode({'next': request.get_full_path()})}"
+        resp = render(request, '403.html', {
+            'board': None,
+            'error_message': 'This board is restricted to logged-in staff.',
+            'show_staff_login': not request.user.is_authenticated,
+            'login_url': login_url,
+        }, status=403)
+    resp['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+def _mark_private_if_staff_only(response, board: Board):
+    if board.staff_only:
+        response['Cache-Control'] = 'private, no-store'
+    return response
+
+
+def _visible_backlinks(post: Post, current_board_id: int) -> list[Post]:
+    """
+    Filters out cross-board backlinks originating from hidden or staff-only boards
+    so private/unlisted board URIs are never leaked onto public threads.
+    """
+    return [
+        ref for ref in post.backlinks.all()
+        if ref.board_id == current_board_id or (not ref.board.is_hidden and not ref.board.staff_only)
+    ]
+
+
+def _get_move_target_boards(user, current_board: Board) -> list[Board]:
+    if not is_staff_check(user):
+        return []
+    scoped_ids = get_scoped_board_ids(user)
+    qs = Board.objects.exclude(id=current_board.id).order_by('uri')
+    if scoped_ids is not None:
+        qs = qs.filter(id__in=scoped_ids)
+    return list(qs)
+
+
 def require_staff_permission(perm: str):
     """
     Ensures the requester is an authenticated staff member holding the
@@ -230,15 +280,18 @@ def _strip_post_markup_for_snippet(text: str, max_len: int = 140) -> str:
     return cleaned
 
 
-def _build_categorized_boards():
+def _build_categorized_boards(include_staff_only: bool = False):
     """
-    Groups all boards into custom columns & stacked segments by BoardCategory
+    Groups listed boards into custom columns & stacked segments by BoardCategory
     (classic segmented Boards box) and builds collapsible sidebar
-    sections for /frames/nav/. Uncategorized boards always appear so no board
-    is ever omitted.
+    sections for /frames/nav/. Hidden (unlisted) boards are always excluded;
+    staff-only boards are included only for logged-in staff.
     """
+    qs = Board.objects.filter(is_hidden=False).select_related('category')
+    if not include_staff_only:
+        qs = qs.filter(staff_only=False)
     boards = list(
-        Board.objects.select_related('category').order_by(
+        qs.order_by(
             'category__column',
             'category__order',
             'category__name',
@@ -292,7 +345,11 @@ def _build_categorized_boards():
 
 def _get_popular_threads(limit: int = 8, pop_filter: str = 'all', pop_sort: str = 'replies'):
     limit = max(1, min(32, int(limit or 8)))
-    qs = Thread.objects.filter(is_archived=False).select_related('board', 'board__category')
+    qs = Thread.objects.filter(
+        is_archived=False,
+        board__is_hidden=False,
+        board__staff_only=False,
+    ).select_related('board', 'board__category')
 
     if pop_filter == 'ws':
         qs = qs.filter(board__is_nsfw=False).exclude(board__category__is_nsfw=True)
@@ -339,7 +396,7 @@ def root_index(request):
     hp_config = HomepageConfig.get_solo()
 
     if hp_config.homepage_mode == 'redirect_first_board':
-        first_board = Board.objects.order_by('uri').first()
+        first_board = Board.objects.filter(is_hidden=False, staff_only=False).order_by('uri').first()
         if first_board:
             return redirect('board:index', uri=first_board.uri)
         return render(request, 'board/base.html', {'board': None})
@@ -352,7 +409,7 @@ def root_index(request):
                 return HttpResponse(html_content, content_type='text/html; charset=utf-8')
             except OSError:
                 pass
-        first_board = Board.objects.order_by('uri').first()
+        first_board = Board.objects.filter(is_hidden=False, staff_only=False).order_by('uri').first()
         if first_board:
             return redirect('board:index', uri=first_board.uri)
         return render(request, 'board/base.html', {'board': None})
@@ -365,7 +422,7 @@ def root_index(request):
     if pop_sort not in ('replies', 'bump'):
         pop_sort = 'replies'
 
-    board_columns, _, has_nsfw_boards = _build_categorized_boards()
+    board_columns, _, has_nsfw_boards = _build_categorized_boards(include_staff_only=is_staff_check(request.user))
     popular_threads = (
         _get_popular_threads(hp_config.popular_threads_count, pop_filter=pop_filter, pop_sort=pop_sort)
         if hp_config.show_popular_threads_box
@@ -434,7 +491,7 @@ def frames_view(request):
         ):
             main_url = requested_main
     elif hp_config.homepage_mode == 'redirect_first_board':
-        first_board = Board.objects.order_by('uri').first()
+        first_board = Board.objects.filter(is_hidden=False, staff_only=False).order_by('uri').first()
         if first_board:
             main_url = reverse('board:index', kwargs={'uri': first_board.uri})
 
@@ -449,7 +506,7 @@ def frames_nav(request):
     if not hp_config.enable_frames:
         raise Http404("Frames mode is disabled.")
 
-    _, nav_sections, has_nsfw_boards = _build_categorized_boards()
+    _, nav_sections, has_nsfw_boards = _build_categorized_boards(include_staff_only=is_staff_check(request.user))
     return render(request, 'board/frames_nav.html', {
         'hp_config': hp_config,
         'nav_sections': nav_sections,
@@ -513,7 +570,7 @@ def submit_ban_appeal(request, ban_id):
 
         latest_appeal = ban.appeals.first()
 
-    board = ban.board or Board.objects.order_by('uri').first()
+    board = ban.board or Board.objects.filter(is_hidden=False, staff_only=False).order_by('uri').first()
     return render(request, 'board/banned.html', {
         'board': board,
         'ban': ban,
@@ -573,6 +630,9 @@ def mod_notice_post(request, uri):
 
 def archive_view(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
 
     archived_qs = (
         Thread.objects.filter(board=board, is_archived=True)
@@ -621,29 +681,35 @@ def archive_view(request, uri):
             'image_count': t.image_replies_count,
         })
 
-    return render(request, 'board/archive.html', {
+    return _mark_private_if_staff_only(render(request, 'board/archive.html', {
         'board': board,
         'archive_rows': archive_rows,
         'page_obj': page_obj,
         'ARCHIVE_RETENTION_DAYS': board.effective_archive_retention_days,
         'archive_enabled': board.effective_enable_archive,
-    })
+    }), board)
 
 
 def board_rules(request, uri):
     record_active_visitor(get_client_ip(request))
     board = get_object_or_404(Board.objects.select_related('category'), uri=uri)
-    return render(request, 'board/rules.html', {
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
+    return _mark_private_if_staff_only(render(request, 'board/rules.html', {
         'board': board,
         'rules_html': render_homepage_text(board.rules) if board.rules else '',
         'announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
         'captcha_on_thread': board.is_captcha_required(is_thread=True),
         'captcha_on_reply': board.is_captcha_required(is_thread=False),
-    })
+    }), board)
 
 
 def board_search(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
     query = request.GET.get('q', '').strip()[:100]
     include_archived = request.GET.get('include_archived') == '1'
 
@@ -706,7 +772,7 @@ def board_search(request, uri):
                     ),
                 })
 
-    return render(request, 'board/search.html', {
+    return _mark_private_if_staff_only(render(request, 'board/search.html', {
         'board': board,
         'query': query,
         'include_archived': include_archived,
@@ -714,7 +780,7 @@ def board_search(request, uri):
         'page_obj': page_obj,
         'total_count': total_count,
         'error_msg': error_msg,
-    })
+    }), board)
 
 
 def captcha_image(request):
@@ -745,7 +811,10 @@ def captcha_image(request):
 
 
 def thread_updates(request, uri, thread_id):
-    thread = get_object_or_404(Thread, id=thread_id, board__uri=uri)
+    thread = get_object_or_404(Thread.objects.select_related('board'), id=thread_id, board__uri=uri)
+    denied = _check_board_access(request, thread.board, json_error=True)
+    if denied is not None:
+        return denied
     try:
         after_post_num = int(request.GET.get('after', 0))
     except (ValueError, TypeError):
@@ -785,7 +854,7 @@ def thread_updates(request, uri, thread_id):
                 cross_map=cross_map,
                 valid_boards=valid_boards,
             ),
-            'backlinks': list(p.backlinks.all()),
+            'backlinks': _visible_backlinks(p, thread.board_id),
         }
         html_payload += render_to_string(partial_tpl, {
             'item': item,
@@ -796,7 +865,7 @@ def thread_updates(request, uri, thread_id):
         }, request=request)
         new_last_num = p.post_num
 
-    return JsonResponse({
+    return _mark_private_if_staff_only(JsonResponse({
         'count': len(posts),
         'html': html_payload,
         'last_num': new_last_num,
@@ -804,12 +873,15 @@ def thread_updates(request, uri, thread_id):
         'is_sticky': thread.is_sticky,
         'is_archived': thread.is_archived,
         'can_reply': (not thread.is_archived) and (not thread.is_locked or is_staff),
-    })
+    }), thread.board)
 
 
 @require_POST
 def report_post(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
     post_ids = request.POST.getlist('delete_post')[:10]
     reason = (request.POST.get('report_reason', '').strip() or 'Rule violation')[:255]
 
@@ -871,6 +943,9 @@ def report_post(request, uri):
 @require_POST
 def delete_post_view(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
 
     # 1. Throttle repeated failed deletion passwords per IP in isolated security cache
     client_ip = get_client_ip(request)
@@ -1174,6 +1249,9 @@ def mod_ban_user(request, uri):
 def catalog(request, uri):
     record_active_visitor(get_client_ip(request))
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
 
     if request.GET.get('reset') == '1':
         response = redirect('board:catalog', uri=uri)
@@ -1263,12 +1341,15 @@ def catalog(request, uri):
     if update_size_cookie:
         response.set_cookie('catalog_size', size, max_age=max_age, samesite='Lax')
 
-    return response
+    return _mark_private_if_staff_only(response, board)
 
 
 def board_index(request, uri, page=1):
     record_active_visitor(get_client_ip(request))
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
     is_staff = is_staff_check(request.user)
 
     if request.method == 'POST':
@@ -1390,7 +1471,7 @@ def board_index(request, uri, page=1):
         thread_previews.append({
             'thread': td['thread'],
             'op': op,
-            'op_backlinks': list(op.backlinks.all()),
+            'op_backlinks': _visible_backlinks(op, board.id),
             'op_content': parse_post_content(
                 op.content,
                 board_uri=uri,
@@ -1413,7 +1494,7 @@ def board_index(request, uri, page=1):
                         cross_map=cross_map,
                         valid_boards=valid_boards
                     ),
-                    'backlinks': list(r.backlinks.all())
+                    'backlinks': _visible_backlinks(r, board.id)
                 }
                 for idx, r in enumerate(td['preview_replies'])
             ],
@@ -1447,7 +1528,7 @@ def board_index(request, uri, page=1):
             })
 
     template_name = 'board/kareha_index.html' if board.is_kareha else 'board/index.html'
-    return render(request, template_name, {
+    return _mark_private_if_staff_only(render(request, template_name, {
         'board': board,
         'thread_previews': thread_previews,
         'kareha_thread_index': kareha_thread_index,
@@ -1461,7 +1542,7 @@ def board_index(request, uri, page=1):
         'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),
         'can_global_ban': user_can_issue_global_ban(request.user),
-    })
+    }), board)
 
 
 def _ajax_captcha_payload(board: Board | None = None, is_thread: bool = False) -> dict:
@@ -1477,10 +1558,13 @@ def _ajax_captcha_payload(board: Board | None = None, is_thread: bool = False) -
 
 def thread_detail(request, uri, thread_id):
     record_active_visitor(get_client_ip(request))
-    thread = get_object_or_404(Thread, id=thread_id, board__uri=uri)
+    thread = get_object_or_404(Thread.objects.select_related('board'), id=thread_id, board__uri=uri)
     board = thread.board
-    is_staff = is_staff_check(request.user)
     is_ajax = request.headers.get('X-Requested-With') == 'XMLHttpRequest'
+    denied = _check_board_access(request, board, json_error=is_ajax)
+    if denied is not None:
+        return denied
+    is_staff = is_staff_check(request.user)
 
     if request.method == 'POST':
         if thread.is_archived or (thread.is_locked and not is_staff):
@@ -1639,7 +1723,7 @@ def thread_detail(request, uri, thread_id):
                 cross_map=cross_map,
                 valid_boards=valid_boards
             ),
-            'backlinks': list(p.backlinks.all()),
+            'backlinks': _visible_backlinks(p, board.id),
         }
         for local_num, p in numbered_posts
     ]
@@ -1649,7 +1733,7 @@ def thread_detail(request, uri, thread_id):
         _, captcha_token = generate_captcha_challenge()
 
     template_name = 'board/kareha_thread.html' if board.is_kareha else 'board/thread.html'
-    return render(request, template_name, {
+    return _mark_private_if_staff_only(render(request, template_name, {
         'board': board,
         'thread': thread,
         'posts': rendered_posts,
@@ -1666,4 +1750,5 @@ def thread_detail(request, uri, thread_id):
         'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),
         'can_global_ban': user_can_issue_global_ban(request.user),
-    })
+        'move_target_boards': _get_move_target_boards(request.user, board),
+    }), board)

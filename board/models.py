@@ -224,6 +224,16 @@ class Board(models.Model):
         default=False,
         help_text="Mark board as Not Safe For Work (hidden when Worksafe Only filter is active).",
     )
+    is_hidden = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Delist this board from navigation bars, homepage, frames sidebar, Popular Threads, and /boards.json. Accessible only by typing its URL directly.",
+    )
+    staff_only = models.BooleanField(
+        default=False,
+        db_index=True,
+        help_text="Restrict viewing, posting, search, and API access on this board to logged-in staff users only. Also hidden from public listings for non-staff visitors.",
+    )
     layout = models.CharField(
         max_length=16,
         choices=LAYOUT_CHOICES,
@@ -374,6 +384,15 @@ class Board(models.Model):
     @property
     def is_kareha(self) -> bool:
         return self.layout == 'kareha'
+
+    @property
+    def is_publicly_listed(self) -> bool:
+        return not self.is_hidden and not self.staff_only
+
+    def user_can_access(self, user) -> bool:
+        if not self.staff_only:
+            return True
+        return bool(user and user.is_authenticated and user.is_staff)
 
     @property
     def effective_allow_files(self) -> bool:

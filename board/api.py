@@ -13,10 +13,21 @@ from .parser import build_quote_resolver_map, parse_post_content
 MAX_API_CATALOG_THREADS = 500
 
 
-def _api_response(data, *, safe: bool = True, max_age: int = 10) -> JsonResponse:
+def _api_response(data, *, safe: bool = True, max_age: int = 10, private: bool = False) -> JsonResponse:
     resp = JsonResponse(data, safe=safe)
-    resp["Cache-Control"] = f"public, max-age={max_age}"
-    resp["Access-Control-Allow-Origin"] = "*"
+    if private:
+        resp["Cache-Control"] = "private, no-store"
+    else:
+        resp["Cache-Control"] = f"public, max-age={max_age}"
+        resp["Access-Control-Allow-Origin"] = "*"
+    return resp
+
+
+def _check_api_board_access(request, board: Board) -> JsonResponse | None:
+    if board.user_can_access(request.user):
+        return None
+    resp = JsonResponse({"error": "This board is restricted to logged-in staff."}, status=403)
+    resp["Cache-Control"] = "private, no-store"
     return resp
 
 
@@ -95,7 +106,11 @@ def _serialize_post(
 
 @require_GET
 def api_boards(request):
-    boards = Board.objects.select_related("category").all().order_by("uri")
+    boards = (
+        Board.objects.filter(is_hidden=False, staff_only=False)
+        .select_related("category")
+        .order_by("uri")
+    )
     payload = {
         "boards": [
             {
@@ -128,6 +143,9 @@ def api_boards(request):
 @require_GET
 def api_catalog(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_api_board_access(request, board)
+    if denied is not None:
+        return denied
     per_page = board.effective_threads_per_page
     limit = (
         min(board.max_pages * per_page, 1000)
@@ -183,12 +201,15 @@ def api_catalog(request, uri):
             )
         pages.append({"page": page_num, "threads": page_threads})
 
-    return _api_response(pages, safe=False)
+    return _api_response(pages, safe=False, private=board.staff_only)
 
 
 @require_GET
 def api_threads(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_api_board_access(request, board)
+    if denied is not None:
+        return denied
     per_page = board.effective_threads_per_page
     limit = (
         min(board.max_pages * per_page, 1000)
@@ -223,12 +244,15 @@ def api_threads(request, uri):
             )
         pages.append({"page": page_num, "threads": page_items})
 
-    return _api_response(pages, safe=False)
+    return _api_response(pages, safe=False, private=board.staff_only)
 
 
 @require_GET
 def api_page(request, uri, page):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_api_board_access(request, board)
+    if denied is not None:
+        return denied
     if page < 1 or (board.max_pages > 0 and page > board.max_pages):
         raise Http404("Page does not exist.")
 
@@ -304,12 +328,15 @@ def api_page(request, uri, page):
             post_list.append(_serialize_post(r, r_html, op_num=op.post_num))
         serialized_threads.append({"posts": post_list})
 
-    return _api_response({"threads": serialized_threads})
+    return _api_response({"threads": serialized_threads}, private=board.staff_only)
 
 
 @require_GET
 def api_thread(request, uri, thread_id):
     thread = get_object_or_404(Thread.objects.select_related("board"), id=thread_id, board__uri=uri)
+    denied = _check_api_board_access(request, thread.board)
+    if denied is not None:
+        return denied
     posts = list(thread.posts.order_by("post_num"))
     op_post = posts[0] if posts else None
     op_num = op_post.post_num if op_post else None
@@ -338,12 +365,15 @@ def api_thread(request, uri, thread_id):
             )
         )
 
-    return _api_response({"posts": serialized_posts})
+    return _api_response({"posts": serialized_posts}, private=thread.board.staff_only)
 
 
 @require_GET
 def api_archive(request, uri):
     board = get_object_or_404(Board, uri=uri)
+    denied = _check_api_board_access(request, board)
+    if denied is not None:
+        return denied
     archived = list(
         Thread.objects.filter(board=board, is_archived=True)
         .order_by("-archived_at", "-id")[:500]
@@ -362,4 +392,4 @@ def api_archive(request, uri):
         for t in archived
         if t.id in op_nums
     ]
-    return _api_response(data, safe=False, max_age=30)
+    return _api_response(data, safe=False, max_age=30, private=board.staff_only)

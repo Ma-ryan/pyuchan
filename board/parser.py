@@ -1,6 +1,7 @@
 import html
 import re
 import secrets
+from django.db.models import Q
 from .models import Post, Board
 
 
@@ -31,9 +32,13 @@ def build_quote_resolver_map(posts: list[Post], current_board_uri: str) -> tuple
             if num_str:
                 cross_needed.add((b_lower, int(num_str)))
 
-    # 1. Batch query valid board URIs
+    # 1. Batch query valid publicly-resolvable board URIs (never leak hidden or
+    # staff-only boards to cross-board quotes from other boards).
+    current_lower = (current_board_uri or "").lower()
     valid_boards = set(
-        Board.objects.filter(uri__in=boards_referenced).values_list('uri', flat=True)
+        Board.objects.filter(uri__in=boards_referenced)
+        .filter(Q(uri=current_lower) | Q(is_hidden=False, staff_only=False))
+        .values_list('uri', flat=True)
     )
 
     # 2. Batch query local post numbers -> thread_id
@@ -148,11 +153,15 @@ def parse_post_content(
         target_board = match.group(1).lower()
         post_num_str = match.group(2)
 
-        # Board validation
+        # Board validation (never resolve hidden/staff-only boards cross-board)
         if valid_boards is not None:
             is_valid_board = target_board in valid_boards
         else:
-            is_valid_board = Board.objects.filter(uri=target_board).exists()
+            is_valid_board = (
+                Board.objects.filter(uri=target_board)
+                .filter(Q(uri=(board_uri or "").lower()) | Q(is_hidden=False, staff_only=False))
+                .exists()
+            )
 
         if not is_valid_board:
             return match.group(0)

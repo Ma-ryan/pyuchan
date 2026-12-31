@@ -18,11 +18,18 @@ def get_site_title() -> str:
 
 def board_nav(request):
     """
-    Evaluates all active boards into a single list once per request,
+    Evaluates listed boards into a single list once per request,
     preventing duplicate queries between top and bottom board navigation strips,
     and exposes the configurable site_title for browser tab titles site-wide.
+    Hidden (unlisted) boards are never listed; staff-only boards are shown only
+    to authenticated staff members.
     """
+    user = getattr(request, 'user', None)
+    is_staff = bool(user and user.is_authenticated and user.is_staff)
+    qs = Board.objects.filter(is_hidden=False)
+    if not is_staff:
+        qs = qs.filter(staff_only=False)
     return {
-        'all_boards': list(Board.objects.all().order_by('uri')),
+        'all_boards': list(qs.order_by('uri')),
         'site_title': get_site_title(),
     }

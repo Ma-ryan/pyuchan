@@ -2266,3 +2266,277 @@ class PyuchanSecurityAndBugTests(TestCase):
 
         r_arch = self.client.get(reverse("board:archive", args=[self.board_a.uri]))
         self.assertNotContains(r_arch, "rgba(214, 218, 240, 0.4)")
+
+    # --- 20. Hidden (Unlisted) & Staff-Only Boards ---
+
+    def test_hidden_unlisted_board_delisted_everywhere_but_accessible_by_url(self):
+        """Hidden boards are delisted from all public surfaces/leaks yet directly accessible by URL."""
+        secret = Board.objects.create(
+            uri="0hid",  # Sorts before 'a' to also test redirect_first_board safety
+            title="Secret Unlisted",
+            is_hidden=True,
+            allow_files=False,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+
+        # Public post on /a/ and a post on /0hid/ quoting >>>/a/1
+        with patch("board.services.check_ip_reputation"):
+            pub_op = create_post(board_id=self.board_a.id, content="Public post on /a/", ip="198.51.100.230")
+            hid_op = create_post(
+                board_id=secret.id,
+                subject="Hidden thread",
+                content=f"Unlisted content referencing >>>/a/{pub_op.post_num}",
+                ip="198.51.100.231",
+            )
+            # Public post trying to probe >>>/0hid/1 must NOT resolve into a quotelink
+            probe_post = create_post(
+                board_id=self.board_a.id,
+                thread_id=pub_op.thread_id,
+                content=f"Probing >>>/0hid/{hid_op.post_num} and >>>/0hid/",
+                ip="198.51.100.232",
+            )
+
+        # 1. Delisted from homepage, Popular Threads, homepage stats, frames nav, board nav strip, and /boards.json
+        r_hp = self.client.get(reverse("board:root"))
+        self.assertEqual(r_hp.status_code, 200)
+        self.assertNotContains(r_hp, "Secret Unlisted")
+        self.assertNotContains(r_hp, "/0hid/")
+        self.assertNotContains(r_hp, "Hidden thread")
+
+        r_nav = self.client.get(reverse("board:frames_nav"))
+        self.assertNotContains(r_nav, "Secret Unlisted")
+        self.assertNotContains(r_nav, "/0hid/")
+
+        r_a = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertNotContains(r_a, 'href="/0hid/"')
+        self.assertNotContains(r_a, 'title="Secret Unlisted"')
+
+        boards_api = [b["board"] for b in self.client.get(reverse("board:api_boards")).json()["boards"]]
+        self.assertNotIn("0hid", boards_api)
+        self.assertIn("a", boards_api)
+
+        # redirect_first_board skips hidden boards even if URI sorts first
+        cfg = HomepageConfig.get_solo()
+        cfg.homepage_mode = "redirect_first_board"
+        cfg.save()
+        r_redir = self.client.get(reverse("board:root"))
+        self.assertEqual(r_redir.status_code, 302)
+        self.assertEqual(r_redir["Location"], reverse("board:index", args=["a"]))
+        cfg.homepage_mode = "builtin"
+        cfg.save()
+
+        # 2. Cross-board quote probing & reverse backlinks do NOT leak /0hid/ onto /a/
+        self.assertFalse(pub_op.backlinks.filter(board=secret).exists())
+        r_a_thread = self.client.get(reverse("board:thread", args=[self.board_a.uri, pub_op.thread_id]))
+        self.assertNotContains(r_a_thread, f"/0hid/res/{hid_op.thread_id}/")
+        self.assertNotContains(r_a_thread, 'href="/0hid/"')
+
+        # 3. Public ban list masks /0hid/ URI for anonymous visitors
+        Ban.objects.create(board=secret, ip_hash=hash_ip("198.51.100.233"), reason="Hidden ban test")
+        r_bans = self.client.get(reverse("board:public_bans"))
+        self.assertNotContains(r_bans, "/0hid/")
+        self.assertContains(r_bans, "(Unlisted)")
+
+        # 4. Direct URL access works for anonymous visitors across HTML and JSON endpoints + includes noindex meta
+        for url in (
+            reverse("board:index", args=[secret.uri]),
+            reverse("board:thread", args=[secret.uri, hid_op.thread_id]),
+            reverse("board:catalog", args=[secret.uri]),
+            reverse("board:archive", args=[secret.uri]),
+            reverse("board:search", args=[secret.uri]),
+            reverse("board:rules", args=[secret.uri]),
+        ):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 200, url)
+            self.assertContains(r, '<meta name="robots" content="noindex, nofollow">')
+
+        r_cat_json = self.client.get(reverse("board:api_catalog", args=[secret.uri]))
+        self.assertEqual(r_cat_json.status_code, 200)
+        r_rules = self.client.get(reverse("board:rules", args=[secret.uri]))
+        self.assertContains(r_rules, "Unlisted")
+
+        # 5. Staff still see hidden boards in the Move Thread modal options
+        su = User.objects.create_superuser(username="hid_su", email="h@b.c", password="pw")
+        self.client.force_login(su)
+        r_staff_thread = self.client.get(reverse("board:thread", args=[self.board_a.uri, pub_op.thread_id]))
+        self.assertContains(r_staff_thread, 'value="0hid"')
+        # And hidden boards stay delisted from public nav even for staff
+        self.assertNotContains(r_staff_thread, 'title="Secret Unlisted"')
+
+    def test_staff_only_board_access_control_and_privacy(self):
+        """Staff-only boards block anonymous and non-staff users across all HTML, POST, and JSON endpoints."""
+        mod_board = Board.objects.create(
+            uri="0mod",  # Sorts before 'a' to verify redirect_first_board skips it
+            title="Staff Lounge",
+            staff_only=True,
+            allow_files=False,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+        hidden_staff = Board.objects.create(
+            uri="0sec",
+            title="Secret Staff",
+            staff_only=True,
+            is_hidden=True,
+            allow_files=False,
+        )
+
+        with patch("board.services.check_ip_reputation"):
+            pub_op = create_post(board_id=self.board_a.id, content="Public OP", ip="198.51.100.240")
+            staff_op = create_post(
+                board_id=mod_board.id,
+                content=f"Internal staff note >>>/a/{pub_op.post_num}",
+                ip="198.51.100.241",
+            )
+
+        # Cross-board backlink from staff-only board must not leak onto /a/
+        self.assertFalse(pub_op.backlinks.filter(board=mod_board).exists())
+
+        # Ban on staff-only board is masked on /bans/ for non-staff
+        Ban.objects.create(board=mod_board, ip_hash=hash_ip("198.51.100.242"), reason="Staff ban")
+
+        regular_user = User.objects.create_user(username="normie", password="pw", is_staff=False)
+        staff_user = User.objects.create_user(username="staffer", password="pw", is_staff=True)
+
+        # 1. Anonymous and authenticated non-staff users cannot see or access staff-only boards
+        for actor in (None, regular_user):
+            self.client.logout()
+            if actor is not None:
+                self.client.force_login(actor)
+
+            # Delisted from homepage, frames nav, nav bar, /boards.json, /bans/
+            r_hp = self.client.get(reverse("board:root"))
+            self.assertNotContains(r_hp, "Staff Lounge")
+            self.assertNotContains(r_hp, "/0mod/")
+            self.assertNotContains(r_hp, "Internal staff note")
+            r_nav = self.client.get(reverse("board:frames_nav"))
+            self.assertNotContains(r_nav, "/0mod/")
+            boards_api = [b["board"] for b in self.client.get(reverse("board:api_boards")).json()["boards"]]
+            self.assertNotIn("0mod", boards_api)
+            self.assertNotIn("0sec", boards_api)
+            r_bans = self.client.get(reverse("board:public_bans"))
+            self.assertNotContains(r_bans, "/0mod/")
+            self.assertContains(r_bans, "(Restricted)")
+
+            # All HTML GET endpoints return 403 + private, no-store
+            for url in (
+                reverse("board:index", args=[mod_board.uri]),
+                reverse("board:thread", args=[mod_board.uri, staff_op.thread_id]),
+                reverse("board:catalog", args=[mod_board.uri]),
+                reverse("board:archive", args=[mod_board.uri]),
+                reverse("board:search", args=[mod_board.uri]),
+                reverse("board:rules", args=[mod_board.uri]),
+            ):
+                r = self.client.get(url)
+                self.assertEqual(r.status_code, 403, url)
+                self.assertIn("no-store", r.get("Cache-Control", ""))
+                self.assertNotContains(r, "Internal staff note", status_code=403)
+                if actor is None:
+                    self.assertContains(r, "Staff Login", status_code=403)
+                else:
+                    self.assertNotContains(r, "Staff Login", status_code=403)
+
+            # All POST endpoints return 403
+            self.assertEqual(
+                self.client.post(reverse("board:index", args=[mod_board.uri]), {"content": "nope"}).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse("board:thread", args=[mod_board.uri, staff_op.thread_id]),
+                    {"content": "nope"},
+                    HTTP_X_REQUESTED_WITH="XMLHttpRequest",
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse("board:delete_post", args=[mod_board.uri]),
+                    {"delete_post": str(staff_op.id), "password": "x"},
+                ).status_code,
+                403,
+            )
+            self.assertEqual(
+                self.client.post(
+                    reverse("board:report_post", args=[mod_board.uri]),
+                    {"delete_post": str(staff_op.id), "report_reason": "x"},
+                ).status_code,
+                403,
+            )
+
+            # All JSON API + thread_updates endpoints return 403 + no CORS wildcard
+            for api_url in (
+                reverse("board:thread_updates", args=[mod_board.uri, staff_op.thread_id]),
+                reverse("board:api_catalog", args=[mod_board.uri]),
+                reverse("board:api_threads", args=[mod_board.uri]),
+                reverse("board:api_page", args=[mod_board.uri, 1]),
+                reverse("board:api_thread", args=[mod_board.uri, staff_op.thread_id]),
+                reverse("board:api_archive", args=[mod_board.uri]),
+            ):
+                r_api = self.client.get(api_url)
+                self.assertEqual(r_api.status_code, 403, api_url)
+                self.assertIn("no-store", r_api.get("Cache-Control", ""))
+                self.assertNotIn("Access-Control-Allow-Origin", r_api)
+
+        # 2. Logged-in staff can see non-hidden staff-only boards in listings and access all endpoints
+        self.client.force_login(staff_user)
+
+        r_hp_staff = self.client.get(reverse("board:root"))
+        self.assertContains(r_hp_staff, "Staff Lounge")
+        self.assertContains(r_hp_staff, "(Staff)")
+        # Hidden + staff-only board stays unlisted even for staff
+        self.assertNotContains(r_hp_staff, "Secret Staff")
+
+        # /boards.json remains public-only so public caches never leak staff boards
+        boards_api_staff = [b["board"] for b in self.client.get(reverse("board:api_boards")).json()["boards"]]
+        self.assertNotIn("0mod", boards_api_staff)
+        self.assertNotIn("0sec", boards_api_staff)
+
+        for url in (
+            reverse("board:index", args=[mod_board.uri]),
+            reverse("board:thread", args=[mod_board.uri, staff_op.thread_id]),
+            reverse("board:catalog", args=[mod_board.uri]),
+            reverse("board:archive", args=[mod_board.uri]),
+            reverse("board:search", args=[mod_board.uri]),
+            reverse("board:rules", args=[mod_board.uri]),
+            reverse("board:index", args=[hidden_staff.uri]),
+        ):
+            r = self.client.get(url)
+            self.assertEqual(r.status_code, 200, url)
+            self.assertIn("private", r.get("Cache-Control", ""))
+            self.assertIn("no-store", r.get("Cache-Control", ""))
+            self.assertContains(r, '<meta name="robots" content="noindex, nofollow">')
+
+        r_staff_idx = self.client.get(reverse("board:index", args=[mod_board.uri]))
+        self.assertContains(r_staff_idx, "[Staff Only]")
+        self.assertContains(r_staff_idx, "Internal staff note")
+
+        # Staff JSON API works with private, no-store and WITHOUT Access-Control-Allow-Origin: *
+        for api_url in (
+            reverse("board:thread_updates", args=[mod_board.uri, staff_op.thread_id]),
+            reverse("board:api_catalog", args=[mod_board.uri]),
+            reverse("board:api_threads", args=[mod_board.uri]),
+            reverse("board:api_page", args=[mod_board.uri, 1]),
+            reverse("board:api_thread", args=[mod_board.uri, staff_op.thread_id]),
+            reverse("board:api_archive", args=[mod_board.uri]),
+        ):
+            r_api = self.client.get(api_url)
+            self.assertEqual(r_api.status_code, 200, api_url)
+            self.assertIn("private", r_api.get("Cache-Control", ""))
+            self.assertIn("no-store", r_api.get("Cache-Control", ""))
+            self.assertNotIn("Access-Control-Allow-Origin", r_api)
+
+        # Staff can post inside the staff-only board
+        with patch("board.services.check_ip_reputation"):
+            r_post = self.client.post(
+                reverse("board:thread", args=[mod_board.uri, staff_op.thread_id]),
+                {"content": "Staff reply works"},
+                REMOTE_ADDR="198.51.100.243",
+            )
+        self.assertEqual(r_post.status_code, 302)
+        self.assertTrue(Post.objects.filter(board=mod_board, content="Staff reply works").exists())

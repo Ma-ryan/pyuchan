@@ -10,7 +10,7 @@
             <img src="{{ banner_url }}" alt="Banner">
         </div>
     {% endif %}
-    <div class="board-title">/{{ board.uri }}/ - {{ board.title }}</div>
+    <div class="board-title">/{{ board.uri }}/ - {{ board.title }}{% if board.staff_only %} <span style="font-size: 11pt; color: #af0a0f;">[Staff Only]</span>{% endif %}</div>
     {% if board.subtitle %}<div class="board-subtitle">{{ board.subtitle }}</div>{% endif %}
 </div>
 

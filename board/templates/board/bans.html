@@ -27,7 +27,13 @@
             <tr style="border-bottom: 1px solid var(--reply-border);">
                 <td style="padding: 6px 5px;">
                     {% if ban.board %}
-                        <a href="{% url 'board:index' ban.board.uri %}">/{{ ban.board.uri }}/</a>
+                        {% if ban.board.staff_only and not user.is_staff %}
+                            <em>(Restricted)</em>
+                        {% elif ban.board.is_hidden and not user.is_staff %}
+                            <em>(Unlisted)</em>
+                        {% else %}
+                            <a href="{% url 'board:index' ban.board.uri %}">/{{ ban.board.uri }}/</a>
+                        {% endif %}
                     {% else %}
                         <strong>GLOBAL</strong>
                     {% endif %}

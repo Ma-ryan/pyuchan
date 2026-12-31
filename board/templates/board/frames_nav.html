@@ -60,7 +60,7 @@
                    data-catalog-url="{% url 'board:catalog' b.uri %}"
                    class="hp-nav-board-link"
                    target="main"
-                   title="/{{ b.uri }}/ - {{ b.title }}"><span class="hp-nav-dir-prefix">/{{ b.uri }}/ - </span>{{ b.title }}</a>
+                   title="/{{ b.uri }}/ - {{ b.title }}"><span class="hp-nav-dir-prefix">/{{ b.uri }}/ - </span>{{ b.title }}{% if b.staff_only %} <span class="hp-nsfw-tag">(Staff)</span>{% endif %}</a>
             </li>
             {% endfor %}
         </ul>

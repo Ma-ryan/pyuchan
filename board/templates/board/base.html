@@ -3,6 +3,9 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
+    {% if board and board.is_hidden or board and board.staff_only %}
+    <meta name="robots" content="noindex, nofollow">
+    {% endif %}
     <script>
         (function() {
             try {
