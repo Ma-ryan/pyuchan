@@ -145,13 +145,6 @@
     <div>
         [<a href="{% url 'board:index' board.uri %}">Return to /{{ board.uri }}/</a>]
     </div>
-    <label style="font-size: 8.5pt;">Style:
-        <select class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
-            <option value="burichan">Yotsuba B</option>
-            <option value="futaba">Yotsuba</option>
-            <option value="tomorrow">Tomorrow (Dark)</option>
-            <option value="headline">Headline (Kareha)</option>
-        </select>
-    </label>
+    {% include 'board/style_selector_partial.html' with wrapper_style="font-size: 8.5pt;" %}
 </div>
 {% endblock %}

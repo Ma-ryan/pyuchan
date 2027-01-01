@@ -40,14 +40,7 @@
     <input type="submit" value="Apply">
     [<a href="{% url 'board:catalog' board.uri %}?reset=1" style="font-size: 8pt;">Reset</a>]
 
-    <label style="margin-left: 12px;">Style:
-        <select class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
-            <option value="burichan">Yotsuba B</option>
-            <option value="futaba">Yotsuba</option>
-            <option value="tomorrow">Tomorrow (Dark)</option>
-            <option value="headline">Headline (Kareha)</option>
-        </select>
-    </label>
+    {% include 'board/style_selector_partial.html' with wrapper_style="margin-left: 12px;" %}
 </form>
 
 <div class="catalog-grid {% if size == 'large' %}large{% endif %}" id="catalog-container">

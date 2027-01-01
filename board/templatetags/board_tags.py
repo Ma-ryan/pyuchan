@@ -34,6 +34,34 @@ def post_date(dt):
 
 
 ALLOWED_IMAGE_EXTS = {'.png', '.jpg', '.jpeg', '.gif', '.webp', '.jxl'}
+VALID_STYLE_FILES = {
+    'burichan': 'burichan.css',
+    'futaba': 'futaba.css',
+    'tomorrow': 'tomorrow.css',
+    'headline': 'headline.css',
+}
+
+
+@register.simple_tag(takes_context=True)
+def active_board_style(context):
+    """
+    Resolves the effective theme key server-side from the user's pyuchan_style
+    cookie or the current board's default style (falling back to 'burichan').
+    """
+    user_style = context.get('user_style') or ''
+    if user_style in VALID_STYLE_FILES:
+        return user_style
+    board = context.get('board')
+    if board is not None:
+        default_style = getattr(board, 'effective_default_style', 'burichan')
+        if default_style in VALID_STYLE_FILES:
+            return default_style
+    return 'burichan'
+
+
+@register.filter(name='style_css_filename')
+def style_css_filename(style_name):
+    return VALID_STYLE_FILES.get(style_name, 'burichan.css')
 
 
 @register.simple_tag

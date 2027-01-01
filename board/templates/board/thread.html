@@ -27,26 +27,19 @@
             {% csrf_token %}
             <button type="submit">{% if thread.is_locked %}Unlock{% else %}Lock{% endif %}</button>
         </form>
-        <button type="button" onclick="document.getElementById('moveThreadModal').showModal();" style="margin-left: 4px;">Move</button>
-    </div>
-
-    <!-- Move Thread Dialog -->
-    <dialog id="moveThreadModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
-        <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}">
-            {% csrf_token %}
-            <div style="font-weight: bold; margin-bottom: 6px;">Move Thread to Another Board</div>
-            <p style="margin: 4px 0 8px 0;">Select target board:</p>
-            <select name="target_board_uri" id="target_board_uri" style="margin-bottom: 12px;" required>
-                {% for b in move_target_boards %}
-                    <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}{% if b.staff_only %} [Staff]{% endif %}{% if b.is_hidden %} [Unlisted]{% endif %}</option>
-                {% endfor %}
-            </select>
-            <div>
+        <details class="mod-move-details" style="display: inline-block; margin-left: 4px; vertical-align: middle;">
+            <summary style="cursor: pointer; display: inline-block; padding: 1px 6px; border: 1px solid #888; background: #eee; color: #000; font-size: 8.5pt;">Move</summary>
+            <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}" style="display: inline-block; margin-left: 4px;">
+                {% csrf_token %}
+                <select name="target_board_uri" required style="font-size: 8.5pt;">
+                    {% for b in move_target_boards %}
+                        <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}{% if b.staff_only %} [Staff]{% endif %}{% if b.is_hidden %} [Unlisted]{% endif %}</option>
+                    {% endfor %}
+                </select>
                 <button type="submit">Move Thread</button>
-                <button type="button" onclick="document.getElementById('moveThreadModal').close();">Cancel</button>
-            </div>
-        </form>
-    </dialog>
+            </form>
+        </details>
+    </div>
 {% endif %}
 
 {% if board_announcement_html %}
@@ -132,7 +125,7 @@
                                  alt="CAPTCHA"
                                  style="vertical-align: middle; cursor: pointer; border: 1px solid #aaa; margin: 0 4px; height: 38px; width: auto;"
                                  onclick="refreshCaptcha()">
-                            <a href="javascript:void(0);" onclick="refreshCaptcha()" style="font-size: 8.5pt; color: #af0a0f;">Click to refresh.</a>
+                            <a href="javascript:void(0);" class="js-only" onclick="refreshCaptcha()" style="font-size: 8.5pt; color: #af0a0f;">Click to refresh.</a>
                             {% if form.captcha.errors %}
                                 <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.captcha.errors.0 }}</div>
                             {% endif %}
@@ -246,8 +239,8 @@
                                 <img src="{{ op_item.post.thumbnail_url }}" alt="No. {{ op_item.post.post_num }}">
                             </summary>
                             <div>
-                                <span class="close-video-btn">[Close Video]</span>
-                                <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                                <span class="close-video-btn js-only">[Close Video]</span>
+                                <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
                                 <video controls loop class="inline-video">
                                     <source src="{{ op_item.post.image.url }}">
                                 </video>
@@ -285,7 +278,7 @@
                 {% if op_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                 {{ op_item.post.created_at|post_date }}
                 <a href="?quote={{ op_item.post.post_num }}#post-box" class="post-num" data-num="{{ op_item.post.post_num }}" title="Quote No. {{ op_item.post.post_num }}">No. {{ op_item.post.post_num }}</a>
-                [<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">Watch</a>]
+                <span class="js-only">[<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">Watch</a>]</span>
 
                 {% if thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
                 {% if thread.is_locked %} <strong>[Locked]</strong>{% endif %}
@@ -305,8 +298,8 @@
 
                 {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
                     <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                        {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Ban</a>]{% endif %}
-                        {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Warn</a>]{% endif %}
+                        {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#ban" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Ban</a>]{% endif %}
+                        {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#warn" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Warn</a>]{% endif %}
                     </span>
                 {% endif %}
             </div>
@@ -331,7 +324,7 @@
 
     {% if not thread.is_archived %}
     <!-- Thread Updater Bar -->
-    <div class="updater-bar">
+    <div class="updater-bar js-only">
         [<a href="javascript:void(0);" id="update-thread-btn">Update</a>]
         <label><input type="checkbox" id="auto-update-cb" checked> Auto</label>
         <span id="update-timer" style="color: #666; margin-left: 4px;"></span>
@@ -361,14 +354,7 @@
                             {% if user.is_staff and can_mod_board and perms.board.delete_post %}
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
-                            <label style="margin-left: 8px;">Style:
-                                <select id="style-selector" class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
-                                    <option value="burichan">Yotsuba B</option>
-                                    <option value="futaba">Yotsuba</option>
-                                    <option value="tomorrow">Tomorrow (Dark)</option>
-                                    <option value="headline">Headline (Kareha)</option>
-                                </select>
-                            </label>
+                            {% include 'board/style_selector_partial.html' with select_id="style-selector" wrapper_style="margin-left: 8px;" %}
                         </td>
                     </tr>
                     <tr>

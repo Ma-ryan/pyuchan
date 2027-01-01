@@ -7,8 +7,8 @@
                 <img src="{{ post.thumbnail_url }}" alt="No. {{ post.post_num }}" class="k-thumb">
             </summary>
             <div>
-                <span class="close-video-btn">[Close Video]</span>
-                <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                <span class="close-video-btn js-only">[Close Video]</span>
+                <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
                 <video controls loop class="inline-video">
                     <source src="{{ post.image.url }}">
                 </video>

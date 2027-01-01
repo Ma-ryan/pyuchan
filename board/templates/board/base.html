@@ -1,4 +1,4 @@
-{% load static %}
+{% load static board_tags %}{% active_board_style as current_style %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -18,8 +18,9 @@
     </script>
     <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
-    <!-- Dynamic Style Selector: Checks cookie, falls back to board default (Yotsuba B / Headline) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% elif board and board.effective_default_style == 'headline' %}headline.css{% else %}burichan.css{% endif %}?v=33">
+    <!-- Server-resolved Style Sheet: Honors pyuchan_style cookie without JS, falls back to board default -->
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <noscript><style>.js-only { display: none !important; } .k-more-opts { display: table-row !important; }</style></noscript>
     <script>
         (function() {
             var boardDefault = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
@@ -30,13 +31,13 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=33';
+                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=34';
             }
         })();
     </script>
     {% block extra_head %}{% endblock %}
 </head>
-<body>
+<body{% block body_attrs %}{% endblock %}>
     <!-- Top Global Board Strip -->
     <div class="board-nav-strip" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
         <div>
@@ -49,7 +50,7 @@
                 ]
             {% endif %}
         </div>
-        <div style="font-size: 8.5pt;">
+        <div class="js-only" style="font-size: 8.5pt;">
             [ <a href="javascript:void(0);" id="watcher-toggle-btn">Watcher (<span id="watcher-count">0</span>)</a> ]
         </div>
     </div>
@@ -163,7 +164,7 @@
                 }
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=33';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=34';
                 }
                 if (document.body && document.body.classList.contains('kareha-page')) {
                     document.body.setAttribute('data-kareha-look', styleName);

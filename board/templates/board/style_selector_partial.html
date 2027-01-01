@@ -1,0 +1,20 @@
+{% load board_tags %}{% active_board_style as current_style %}{% with next_path=request.get_full_path|default:'/' %}
+<span class="js-only">
+    <label{% if wrapper_style %} style="{{ wrapper_style }}"{% endif %}>{{ label|default:"Style:" }}
+        <select{% if select_id %} id="{{ select_id }}"{% endif %} class="style-selector{% if extra_class %} {{ extra_class }}{% endif %}" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
+            <option value="burichan"{% if current_style == 'burichan' %} selected{% endif %}>Yotsuba B</option>
+            <option value="futaba"{% if current_style == 'futaba' %} selected{% endif %}>Yotsuba</option>
+            <option value="tomorrow"{% if current_style == 'tomorrow' %} selected{% endif %}>Tomorrow (Dark)</option>
+            <option value="headline"{% if current_style == 'headline' %} selected{% endif %}>Headline (Kareha)</option>
+        </select>
+    </label>
+</span>
+<noscript>
+    <span class="nojs-style-links"{% if wrapper_style %} style="{{ wrapper_style }}"{% endif %}>{{ label|default:"Style:" }}
+        {% if current_style == 'burichan' %}<strong>Yotsuba B</strong>{% else %}<a href="{% url 'board:set_prefs' %}?style=burichan&amp;next={{ next_path|urlencode }}">Yotsuba B</a>{% endif %} /
+        {% if current_style == 'futaba' %}<strong>Yotsuba</strong>{% else %}<a href="{% url 'board:set_prefs' %}?style=futaba&amp;next={{ next_path|urlencode }}">Yotsuba</a>{% endif %} /
+        {% if current_style == 'tomorrow' %}<strong>Tomorrow</strong>{% else %}<a href="{% url 'board:set_prefs' %}?style=tomorrow&amp;next={{ next_path|urlencode }}">Tomorrow</a>{% endif %} /
+        {% if current_style == 'headline' %}<strong>Headline</strong>{% else %}<a href="{% url 'board:set_prefs' %}?style=headline&amp;next={{ next_path|urlencode }}">Headline</a>{% endif %}
+    </span>
+</noscript>
+{% endwith %}

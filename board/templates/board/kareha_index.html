@@ -1,8 +1,10 @@
 {% extends 'board/base.html' %}
 {% load static board_tags %}
 
+{% block body_attrs %} class="kareha-page" data-kareha-look="{% active_board_style %}"{% endblock %}
+
 {% block extra_head %}
-<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=6">
+<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=7">
 <script>
     (function() {
         var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -64,13 +66,14 @@
 </div>
 
 <!-- Board Look Switcher (#stylebox) -->
+{% active_board_style as current_style %}
 <div id="k-stylebox" class="k-outerbox">
     <div class="k-innerbox">
         <strong>Board look:</strong>
-        <a href="javascript:void(0);" data-look="headline" onclick="setKarehaLook('headline');">Headline</a>
-        <a href="javascript:void(0);" data-look="burichan" onclick="setKarehaLook('burichan');">Yotsuba B</a>
-        <a href="javascript:void(0);" data-look="futaba" onclick="setKarehaLook('futaba');">Yotsuba</a>
-        <a href="javascript:void(0);" data-look="tomorrow" onclick="setKarehaLook('tomorrow');">Tomorrow (Dark)</a>
+        <a href="{% url 'board:set_prefs' %}?style=headline&amp;next={{ request.get_full_path|urlencode }}" data-look="headline" class="{% if current_style == 'headline' %}k-active-look{% endif %}" onclick="setKarehaLook('headline'); return false;">Headline</a>
+        <a href="{% url 'board:set_prefs' %}?style=burichan&amp;next={{ request.get_full_path|urlencode }}" data-look="burichan" class="{% if current_style == 'burichan' %}k-active-look{% endif %}" onclick="setKarehaLook('burichan'); return false;">Yotsuba B</a>
+        <a href="{% url 'board:set_prefs' %}?style=futaba&amp;next={{ request.get_full_path|urlencode }}" data-look="futaba" class="{% if current_style == 'futaba' %}k-active-look{% endif %}" onclick="setKarehaLook('futaba'); return false;">Yotsuba</a>
+        <a href="{% url 'board:set_prefs' %}?style=tomorrow&amp;next={{ request.get_full_path|urlencode }}" data-look="tomorrow" class="{% if current_style == 'tomorrow' %}k-active-look{% endif %}" onclick="setKarehaLook('tomorrow'); return false;">Tomorrow (Dark)</a>
     </div>
 </div>
 
@@ -120,8 +123,8 @@
                 </h2>
 
                 <div class="k-threadnavigation">
-                    <a href="javascript:void(0);" class="qol-btn hide-post-btn" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[&minus;]</a>
-                    <a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}" title="Watch thread">[Watch]</a>
+                    <a href="javascript:void(0);" class="qol-btn hide-post-btn js-only" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[&minus;]</a>
+                    <a href="javascript:void(0);" class="qol-btn watch-thread-btn js-only" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}" title="Watch thread">[Watch]</a>
                     <a href="#menu" title="Jump to thread list">&#9632;</a>
                     {% if not forloop.first %}
                         <a href="#t-idx-{{ forloop.counter|add:'-1' }}" title="Jump to previous thread">&#9650;</a>
@@ -175,10 +178,10 @@
                         {% endif %}
 
                         <span class="k-deletebutton">
-                            [<a href="javascript:void(0);" onclick="openKarehaDelModal({{ item.op.id }}, {{ item.op.post_num }}, {% if item.op.image %}true{% else %}false{% endif %});">Del</a>]
+                            [<a href="{% url 'board:post_actions' board.uri item.op.id %}" onclick="openKarehaDelModal({{ item.op.id }}, {{ item.op.post_num }}, {% if item.op.image %}true{% else %}false{% endif %}); return false;">Del</a>]
                             {% if user.is_staff and can_mod_board %}
-                                {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Ban</a>]{% endif %}
-                                {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Warn</a>]{% endif %}
+                                {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#ban" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Ban</a>]{% endif %}
+                                {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#warn" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Warn</a>]{% endif %}
                             {% endif %}
                         </span>
                     </h3>
@@ -195,7 +198,7 @@
                     <div class="omitted-notice k-repliesomitted">
                         <span>{{ item.omitted_count }} post{{ item.omitted_count|pluralize }} omitted.</span>
                         <span>
-                            [<a href="javascript:void(0);" class="expand-thread-btn" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}">Expand</a>]
+                            <span class="js-only">[<a href="javascript:void(0);" class="expand-thread-btn" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}">Expand</a>]</span>
                             [<a href="{% url 'board:thread' board.uri item.thread.id %}">Entire thread</a>]
                         </span>
                     </div>
@@ -230,7 +233,7 @@
                                     {% endif %}
                                     <input type="text" name="email" size="18" placeholder="email or sage">
                                     <input type="submit" value="Reply">
-                                    <small style="margin-left: 6px;">
+                                    <small class="js-only" style="margin-left: 6px;">
                                         <a href="javascript:void(0);" onclick="toggleKarehaOpts(this);">More options...</a>
                                     </small>
                                 </td>
@@ -253,10 +256,11 @@
                             <tr class="k-captcha-row">
                                 <td class="k-label">Verification:</td>
                                 <td>
-                                    <input type="hidden" name="captcha_token" value="">
+                                    <input type="hidden" name="captcha_token" value="{{ reply_captcha_token }}">
                                     <input type="text" name="captcha" size="12" autocomplete="off" required onfocus="loadKarehaFormCaptcha(this.closest('form'));">
-                                    <img src="" alt="CAPTCHA" class="k-lazy-captcha-img" style="vertical-align: middle; height: 32px; border: 1px solid #999; cursor: pointer; display: none;" onclick="loadKarehaFormCaptcha(this.closest('form'), true);">
-                                    <small><a href="javascript:void(0);" onclick="loadKarehaFormCaptcha(this.closest('form'), true);">Load/Refresh</a></small>
+                                    <img src="" data-initial-src="{% url 'board:captcha_image' %}?token={{ reply_captcha_token }}" alt="CAPTCHA" class="k-lazy-captcha-img js-only" style="vertical-align: middle; height: 32px; border: 1px solid #999; cursor: pointer; display: none;" onclick="loadKarehaFormCaptcha(this.closest('form'), true);">
+                                    <noscript><img src="{% url 'board:captcha_image' %}?token={{ reply_captcha_token }}" alt="CAPTCHA" style="vertical-align: middle; height: 32px; border: 1px solid #999; margin: 0 4px;"></noscript>
+                                    <small class="js-only"><a href="javascript:void(0);" onclick="loadKarehaFormCaptcha(this.closest('form'), true);">Load/Refresh</a></small>
                                 </td>
                             </tr>
                             {% endif %}
@@ -375,7 +379,7 @@
                                      alt="CAPTCHA"
                                      style="vertical-align: middle; cursor: pointer; border: 1px solid #999; margin: 0 4px; height: 34px; width: auto;"
                                      onclick="refreshCaptcha()">
-                                <small><a href="javascript:void(0);" onclick="refreshCaptcha()">Refresh</a></small>
+                                <small class="js-only"><a href="javascript:void(0);" onclick="refreshCaptcha()">Refresh</a></small>
                                 {% if form.captcha.errors %}
                                     <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.captcha.errors.0 }}</div>
                                 {% endif %}
@@ -527,13 +531,20 @@
         var tokInput = formEl.querySelector('input[name="captcha_token"]');
         var imgEl = formEl.querySelector('.k-lazy-captcha-img');
         if (!tokInput || !imgEl) return;
-        if (!force && tokInput.value) return;
+        if (!force && imgEl.dataset.loaded === '1') return;
+        if (!force && tokInput.value && imgEl.dataset.initialSrc) {
+            imgEl.src = imgEl.dataset.initialSrc;
+            imgEl.style.display = 'inline-block';
+            imgEl.dataset.loaded = '1';
+            return;
+        }
         fetch('/captcha/?json=1')
             .then(function(r) { return r.json(); })
             .then(function(data) {
                 tokInput.value = data.token;
                 imgEl.src = data.img_url;
                 imgEl.style.display = 'inline-block';
+                imgEl.dataset.loaded = '1';
                 var capInput = formEl.querySelector('input[name="captcha"]');
                 if (capInput) capInput.value = '';
             })

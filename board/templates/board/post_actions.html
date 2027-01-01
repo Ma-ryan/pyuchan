@@ -1,0 +1,136 @@
+{% extends 'board/base.html' %}
+{% load static board_tags %}
+
+{% block title %}/{{ board.uri }}/ - Actions for No. {{ post.post_num }} - {{ site_title }}{% endblock %}
+
+{% block content %}
+<div class="nav-links" style="margin: 6px 0 10px 0; font-size: 9pt;">
+    [<a href="{% url 'board:thread' board.uri post.thread_id %}#p{{ post.post_num }}">Back to Thread</a>]
+    [<a href="{% url 'board:index' board.uri %}">Return to /{{ board.uri }}/</a>]
+</div>
+
+<div class="board-header">
+    <div class="board-title">/{{ board.uri }}/ &mdash; Post No. {{ post.post_num }}</div>
+</div>
+
+<div class="reply" style="display: block; max-width: 680px; margin: 12px auto; padding: 12px 14px;">
+    <div style="margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid var(--hr-color, #b7c5d9);">
+        <strong>Post Summary:</strong>
+        {% if post.subject %}<span class="post-subject">{{ post.subject }}</span> {% endif %}
+        <span class="post-name">{{ post.name }}</span>
+        {% if post.tripcode %}<span class="post-tripcode">{{ post.tripcode }}</span>{% endif %}
+        &mdash; {{ post.created_at|post_date }}
+        No. {{ post.post_num }}
+        {% if post.is_op %}<strong>(OP)</strong>{% endif %}
+        {% if post.image %}
+            <div style="font-size: 8.5pt; margin-top: 3px;">
+                File: <a href="{{ post.image.url }}" target="_blank">{{ post.file_name }}</a> ({{ post.file_size|filesizeformat }})
+            </div>
+        {% endif %}
+        {% if post.content %}
+            <div style="margin-top: 6px; font-size: 9pt; white-space: pre-wrap;">{{ post.content|truncatechars:240 }}</div>
+        {% endif %}
+    </div>
+
+    <!-- Delete Post / File -->
+    <fieldset id="delete" style="margin-bottom: 12px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Delete Post</strong></legend>
+        <form method="post" action="{% url 'board:delete_post' board.uri %}">
+            {% csrf_token %}
+            <input type="hidden" name="delete_post" value="{{ post.id }}">
+            <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}">
+            <div style="margin-bottom: 8px;">
+                <label>Deletion Password: <input type="password" name="password" size="20" autocomplete="current-password"></label>
+                {% if post.image %}
+                    <label style="margin-left: 8px;"><input type="checkbox" name="file_only"> File only</label>
+                {% endif %}
+            </div>
+            <div>
+                <button type="submit">Delete Post</button>
+                {% if user.is_staff and can_mod_board and perms.board.delete_post %}
+                    <button type="submit" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn" style="margin-left: 6px;">Staff Delete (no password)</button>
+                {% endif %}
+            </div>
+        </form>
+    </fieldset>
+
+    <!-- Report Post -->
+    <fieldset id="report" style="margin-bottom: 12px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Report Post</strong></legend>
+        <form method="post" action="{% url 'board:report_post' board.uri %}">
+            {% csrf_token %}
+            <input type="hidden" name="delete_post" value="{{ post.id }}">
+            <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}#p{{ post.post_num }}">
+            <div style="margin-bottom: 8px;">
+                <label>Reason: <input type="text" name="report_reason" size="34" maxlength="255" placeholder="Rule violation"></label>
+            </div>
+            <div>
+                <button type="submit">Submit Report</button>
+            </div>
+        </form>
+    </fieldset>
+
+    {% if user.is_staff and can_mod_board and perms.board.change_post %}
+    <!-- Staff: Public Notice / Warning -->
+    <fieldset id="warn" style="margin-bottom: 12px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Staff: Public Notice / Warning</strong></legend>
+        <form method="post" action="{% url 'board:mod_notice' board.uri %}">
+            {% csrf_token %}
+            <input type="hidden" name="post_id" value="{{ post.id }}">
+            <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}#p{{ post.post_num }}">
+            <div style="margin-bottom: 8px;">
+                <label>Notice text (leave empty to clear):<br>
+                    <input type="text" name="notice_text" size="46" maxlength="255" value="{{ post.mod_notice }}" placeholder="(USER WAS WARNED FOR THIS POST)">
+                </label>
+            </div>
+            <div>
+                <button type="submit">Save Notice</button>
+            </div>
+        </form>
+    </fieldset>
+    {% endif %}
+
+    {% if user.is_staff and can_mod_board and perms.board.add_ban %}
+    <!-- Staff: Ban Poster -->
+    <fieldset id="ban" style="margin-bottom: 4px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Staff: Ban Poster of No. {{ post.post_num }}</strong></legend>
+        <form method="post" action="{% url 'board:mod_ban' board.uri %}">
+            {% csrf_token %}
+            <input type="hidden" name="post_id" value="{{ post.id }}">
+            <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}#p{{ post.post_num }}">
+            <div style="margin-bottom: 6px;">
+                <label>Reason: <input type="text" name="reason" value="Rule violation" size="34" maxlength="500"></label>
+            </div>
+            <div style="margin-bottom: 6px;">
+                <label>Duration:
+                    <input type="number" name="duration_value" value="3" min="1" style="width: 56px;">
+                    <select name="duration_unit">
+                        <option value="hours">Hour(s)</option>
+                        <option value="days" selected>Day(s)</option>
+                        <option value="weeks">Week(s)</option>
+                    </select>
+                </label>
+                <label style="margin-left: 8px;">
+                    <input type="checkbox" name="is_permanent"> Permanent
+                </label>
+            </div>
+            <div style="margin-bottom: 6px;">
+                {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
+                <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
+                <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
+                <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
+            </div>
+            <div style="margin-bottom: 8px;">
+                <label>
+                    <input type="checkbox" name="attach_ban_notice" checked> Attach Notice:
+                    <input type="text" name="ban_notice_text" value="(USER WAS BANNED FOR THIS POST)" size="34" maxlength="255">
+                </label>
+            </div>
+            <div>
+                <button type="submit">Execute Ban</button>
+            </div>
+        </form>
+    </fieldset>
+    {% endif %}
+</div>
+{% endblock %}

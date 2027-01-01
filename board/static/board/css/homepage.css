@@ -138,7 +138,7 @@ body.hp-body a:hover {
     text-decoration: underline;
 }
 
-/* Header Dropdown Menus (filter ▼ / options ▼) */
+/* Header Dropdown Menus (filter ▼ / options ▼) — native <details> works with or without JS */
 .hp-menu-wrap {
     position: relative;
     font-size: 9pt;
@@ -153,6 +153,12 @@ body.hp-body a:hover {
     font-size: 9pt;
     cursor: pointer;
     padding: 1px 4px;
+    list-style: none;
+    user-select: none;
+}
+
+.hp-menu-btn::-webkit-details-marker {
+    display: none;
 }
 
 .hp-menu-btn:hover {
@@ -173,6 +179,7 @@ body.hp-body a:hover {
     text-align: left;
 }
 
+.hp-menu-wrap[open] > .hp-menu-dropdown,
 .hp-menu-dropdown.open {
     display: block;
 }
@@ -555,12 +562,25 @@ body.hp-nav-body a:hover {
     padding: 2px 5px;
     cursor: pointer;
     user-select: none;
+    list-style: none;
+}
+
+.hp-nav-cat-bar::-webkit-details-marker {
+    display: none;
 }
 
 .hp-nav-cat-toggle {
     font-family: monospace;
     font-size: 9pt;
     line-height: 1;
+}
+
+details.hp-nav-section[open] > summary .hp-nav-cat-toggle::before {
+    content: "\2212";
+}
+
+details.hp-nav-section:not([open]) > summary .hp-nav-cat-toggle::before {
+    content: "+";
 }
 
 .hp-nav-list {

@@ -1122,7 +1122,7 @@ class PyuchanSecurityAndBugTests(TestCase):
         self.assertEqual(idx_resp.status_code, 200)
         self.assertContains(idx_resp, 'class="expand-thread-btn"')
         self.assertContains(idx_resp, 'class="qol-btn watch-thread-btn"')
-        self.assertContains(idx_resp, 'class="qol-btn hide-post-btn"')
+        self.assertContains(idx_resp, 'qol-btn hide-post-btn')
         self.assertContains(idx_resp, f'/{self.board_a.uri}/res/{thread.id}/#p500')
         self.assertContains(idx_resp, '<option value="tomorrow">Tomorrow (Dark)</option>')
 
@@ -1378,7 +1378,7 @@ class PyuchanSecurityAndBugTests(TestCase):
         self.assertContains(resp, "burichan.css")
         self.assertContains(resp, 'class="hp-style-corner"')
         self.assertContains(resp, '- <a href="https://github.com/Ma-ryan/pyuchan" target="_blank" rel="noopener noreferrer">pyuchan</a> -')
-        self.assertContains(resp, '<option value="burichan">Yotsuba B</option>')
+        self.assertContains(resp, '<option value="burichan" selected>Yotsuba B</option>')
         self.assertContains(resp, '<option value="futaba">Yotsuba</option>')
         self.assertContains(resp, '<option value="tomorrow">Tomorrow (Dark)</option>')
 
@@ -2025,7 +2025,8 @@ class PyuchanSecurityAndBugTests(TestCase):
         ):
             r = self.client.get(url)
             self.assertEqual(r.status_code, 200, url)
-            self.assertContains(r, '<option value="headline">Headline (Kareha)</option>')
+            self.assertContains(r, 'value="headline"')
+            self.assertContains(r, "Headline (Kareha)</option>")
 
         # Frames shell and nav sidebar include headline.css in their theme maps
         r_frames = self.client.get(reverse("board:frames"))
@@ -2796,3 +2797,178 @@ class PyuchanSecurityAndBugTests(TestCase):
                     delete_post_media(rep_comfy)
                 rep_comfy.refresh_from_db()
                 self.assertIsNone(rep_comfy.image_metadata)
+
+    # --- 23. No-JS Progressive Enhancement & Fallbacks ---
+
+    def test_nojs_theme_and_preferences_cookies(self):
+        """Server-side /prefs/ sets validated theme/layout cookies and templates honor them without JS."""
+        nsfw_board = Board.objects.create(uri="x", title="NSFW Board", is_nsfw=True)
+        hp_cfg = HomepageConfig.get_solo()
+        hp_cfg.homepage_mode = "classic"
+        hp_cfg.enable_frames = True
+        hp_cfg.save()
+
+        # 1. Valid style switch sets cookie and redirects safely
+        r_set = self.client.get(reverse("board:set_prefs"), {"style": "tomorrow", "next": f"/{self.board_a.uri}/"})
+        self.assertEqual(r_set.status_code, 302)
+        self.assertEqual(r_set["Location"], f"/{self.board_a.uri}/")
+        self.assertEqual(r_set.cookies["pyuchan_style"].value, "tomorrow")
+        self.assertIn("no-store", r_set.get("Cache-Control", ""))
+
+        # Board page resolves tomorrow.css server-side without JS
+        r_board = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertContains(r_board, "board/css/tomorrow.css")
+        self.assertContains(r_board, '<option value="tomorrow" selected>Tomorrow (Dark)</option>')
+        self.assertContains(r_board, "<strong>Tomorrow</strong>")
+
+        # 2. Open redirect & invalid style values are rejected safely
+        r_bad_next = self.client.get(reverse("board:set_prefs"), {"style": "futaba", "next": "//evil.example/pwn"})
+        self.assertEqual(r_bad_next.status_code, 302)
+        self.assertEqual(r_bad_next["Location"], "/")
+
+        r_bad_slash = self.client.get(reverse("board:set_prefs"), {"style": "futaba", "next": "/\\evil.example"})
+        self.assertEqual(r_bad_slash.status_code, 302)
+        self.assertEqual(r_bad_slash["Location"], "/")
+
+        r_bad_style = self.client.get(reverse("board:set_prefs"), {"style": "../../etc/passwd", "next": "/"})
+        self.assertNotIn("pyuchan_style", r_bad_style.cookies)
+
+        # 3. Homepage Use Catalog & Worksafe Only work server-side via native <details> menus
+        self.client.get(reverse("board:set_prefs"), {"catalog": "1", "ws": "1", "next": "/"})
+        r_hp = self.client.get("/")
+        self.assertEqual(r_hp.status_code, 200)
+        self.assertContains(r_hp, '<details class="hp-menu-wrap" id="hp-boards-filter-details">')
+        self.assertContains(r_hp, '<details class="hp-menu-wrap" id="hp-pop-options-details">')
+        self.assertContains(r_hp, f'href="/{self.board_a.uri}/catalog/"')
+        self.assertContains(r_hp, 'class="hp-nsfw-hidden" data-nsfw="1"')
+
+        # 4. Frames mode preference redirects / -> /frames/ server-side and renders /frames/nav/ dirs
+        self.client.get(reverse("board:set_prefs"), {"frames": "1", "dirs": "1", "next": "/frames/"})
+        r_root = self.client.get("/")
+        self.assertEqual(r_root.status_code, 302)
+        self.assertEqual(r_root["Location"], reverse("board:frames"))
+
+        r_framed = self.client.get("/?framed=1")
+        self.assertEqual(r_framed.status_code, 200)
+
+        r_nav = self.client.get(reverse("board:frames_nav"))
+        self.assertEqual(r_nav.status_code, 200)
+        self.assertContains(r_nav, 'class="hp-nav-body hp-show-dirs"')
+        self.assertContains(r_nav, '<details class="hp-nav-section')
+        self.assertContains(r_nav, "Hide Directories")
+        self.assertContains(r_nav, "Show All Boards")
+        self.assertContains(r_nav, f'href="/{self.board_a.uri}/catalog/"')
+        # Suppress unused warning
+        self.assertTrue(nsfw_board.is_nsfw)
+
+    def test_nojs_kareha_captcha_post_actions_and_staff_controls(self):
+        """Kareha works fully without JS: server-side body look, inline CAPTCHA, [Del]/Report/Ban/Warn, and Move."""
+        from board.captcha import get_captcha_text
+
+        k_board = Board.objects.create(
+            uri="knojs",
+            title="Kareha NoJS",
+            layout="kareha",
+            allow_files=True,
+            require_file_on_op=False,
+            captcha_on_thread=True,
+            captcha_on_reply=True,
+        )
+        staff_only_board = Board.objects.create(uri="kpriv", title="Private Board", staff_only=True)
+
+        with patch("board.services.check_ip_reputation"):
+            op = create_post(
+                board_id=k_board.id,
+                subject="No-JS Kareha Thread",
+                content="OP text",
+                password="secret-delete-pass",
+                ip="198.51.100.210",
+            )
+            reply = create_post(
+                board_id=k_board.id,
+                thread_id=op.thread_id,
+                content="Reply to delete",
+                password="reply-delete-pass",
+                ip="198.51.100.211",
+            )
+            priv_op = create_post(
+                board_id=staff_only_board.id,
+                subject="Secret OP",
+                content="Staff only body",
+                ip="198.51.100.212",
+            )
+
+        # 1. Kareha index sets body class/data-kareha-look server-side and populates reply CAPTCHA without JS
+        r_idx = self.client.get(reverse("board:index", args=[k_board.uri]))
+        self.assertEqual(r_idx.status_code, 200)
+        self.assertContains(r_idx, '<body class="kareha-page" data-kareha-look="headline">')
+        reply_tok = r_idx.context["reply_captcha_token"]
+        self.assertTrue(bool(reply_tok))
+        self.assertContains(r_idx, f'<input type="hidden" name="captcha_token" value="{reply_tok}">')
+        self.assertContains(r_idx, f'<noscript><img src="/captcha/?token={reply_tok}"')
+        self.assertContains(r_idx, reverse("board:post_actions", args=[k_board.uri, op.id]))
+
+        # Inline reply submitted directly from Kareha index with server-rendered token succeeds without JS
+        answer = get_captcha_text(reply_tok)
+        self.assertIsNotNone(answer)
+        with patch("board.services.check_ip_reputation"):
+            r_inline_reply = self.client.post(
+                reverse("board:thread", args=[k_board.uri, op.thread_id]),
+                {
+                    "content": "Posted from Kareha index with zero JS!",
+                    "captcha_token": reply_tok,
+                    "captcha": answer,
+                },
+                REMOTE_ADDR="198.51.100.213",
+            )
+        self.assertEqual(r_inline_reply.status_code, 302)
+        self.assertTrue(Post.objects.filter(board=k_board, content="Posted from Kareha index with zero JS!").exists())
+
+        # 2. No-JS post actions page allows user reporting and password deletion, and hides staff forms
+        actions_url = reverse("board:post_actions", args=[k_board.uri, reply.id])
+        r_act = self.client.get(actions_url)
+        self.assertEqual(r_act.status_code, 200)
+        self.assertContains(r_act, "Delete Post")
+        self.assertContains(r_act, "Submit Report")
+        self.assertNotContains(r_act, "Execute Ban")
+        self.assertNotContains(r_act, "Save Notice")
+
+        # Staff-only board post_actions is denied (403) to anonymous users
+        r_priv_act = self.client.get(reverse("board:post_actions", args=[staff_only_board.uri, priv_op.id]))
+        self.assertEqual(r_priv_act.status_code, 403)
+
+        # User deletes reply via post_actions hidden `next` redirect -> redirects cleanly to thread (not 404!)
+        thread_url = reverse("board:thread", args=[k_board.uri, op.thread_id])
+        r_del = self.client.post(
+            reverse("board:delete_post", args=[k_board.uri]),
+            {"delete_post": str(reply.id), "password": "reply-delete-pass", "next": thread_url},
+            REMOTE_ADDR="198.51.100.214",
+        )
+        self.assertEqual(r_del.status_code, 302)
+        self.assertEqual(r_del["Location"], thread_url)
+        self.assertFalse(Post.objects.filter(id=reply.id).exists())
+
+        # 3. Staff user gets Ban/Warn forms on post_actions and native <details> Move control on thread
+        self.client.force_login(self.superuser)
+        r_thread_staff = self.client.get(thread_url)
+        self.assertContains(r_thread_staff, '<details class="mod-move-details"')
+
+        r_act_staff = self.client.get(reverse("board:post_actions", args=[k_board.uri, op.id]))
+        self.assertContains(r_act_staff, "Execute Ban")
+        self.assertContains(r_act_staff, "Save Notice")
+
+        # Staff ban + delete OP redirects to board index (never back to deleted thread!)
+        r_ban_del = self.client.post(
+            reverse("board:mod_ban", args=[k_board.uri]),
+            {
+                "post_id": str(op.id),
+                "reason": "NoJS mod ban test",
+                "duration_value": "1",
+                "duration_unit": "days",
+                "delete_after_ban": "on",
+                "next": thread_url,
+            },
+        )
+        self.assertEqual(r_ban_del.status_code, 302)
+        self.assertEqual(r_ban_del["Location"], reverse("board:index", args=[k_board.uri]))
+        self.assertFalse(Thread.objects.filter(id=op.thread_id).exists())

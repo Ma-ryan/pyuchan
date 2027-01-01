@@ -1,4 +1,4 @@
-{% load static %}
+{% load static board_tags %}{% active_board_style as current_style %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -23,8 +23,9 @@
             {% endif %}
         })();
     </script>
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=32">
-    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=2">
+    <noscript><style>.js-only { display: none !important; }</style></noscript>
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -33,7 +34,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=32';
+                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=34';
             }
         })();
     </script>
@@ -66,7 +67,7 @@
             <div class="hp-box-bar highlight">
                 <h2>{{ hp_config.intro_title }}</h2>
                 {% if hp_config.intro_dismissible %}
-                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-intro-box');">&times;</button>
+                    <button type="button" class="hp-box-close js-only" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-intro-box');">&times;</button>
                 {% endif %}
             </div>
             <div class="hp-box-content">
@@ -81,7 +82,7 @@
             <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
                 <h2>{{ box.title }}</h2>
                 {% if box.is_dismissible %}
-                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                    <button type="button" class="hp-box-close js-only" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
                 {% endif %}
             </div>
             <div class="hp-box-content">{{ box.content_html }}</div>
@@ -93,28 +94,35 @@
         <section class="hp-box" id="hp-boards-box">
             <div class="hp-box-bar">
                 <h2>{{ hp_config.boards_box_title }}</h2>
-                <div class="hp-menu-wrap">
-                    <button type="button" class="hp-menu-btn" id="hp-boards-filter-btn" aria-expanded="false" onclick="toggleHpMenu('hp-boards-filter-menu', this);">filter &#9662;</button>
+                <details class="hp-menu-wrap" id="hp-boards-filter-details">
+                    <summary class="hp-menu-btn" id="hp-boards-filter-btn">filter &#9662;</summary>
                     <div class="hp-menu-dropdown" id="hp-boards-filter-menu">
                         {% if hp_config.enable_frames %}
-                        <button type="button" class="hp-menu-item" id="hp-opt-frames" onclick="toggleUseFrames();">
+                        <a class="hp-menu-item" id="hp-opt-frames"
+                           href="{% if is_framed %}{% url 'board:set_prefs' %}?frames=0&amp;next=/{% else %}{% url 'board:set_prefs' %}?frames=1&amp;next={% url 'board:frames' %}{% endif %}"
+                           target="_top"
+                           onclick="toggleUseFrames(); return false;">
                             <span class="hp-menu-check" id="hp-chk-frames">{% if is_framed %}&#10003;{% endif %}</span>
                             <span>Use Frames</span>
-                        </button>
+                        </a>
                         {% endif %}
-                        <button type="button" class="hp-menu-item" id="hp-opt-catalog" onclick="toggleUseCatalog();">
-                            <span class="hp-menu-check" id="hp-chk-catalog"></span>
+                        <a class="hp-menu-item" id="hp-opt-catalog"
+                           href="{% url 'board:set_prefs' %}?catalog={% if hp_use_catalog %}0{% else %}1{% endif %}&amp;next={{ request.get_full_path|urlencode }}"
+                           onclick="toggleUseCatalog(); return false;">
+                            <span class="hp-menu-check" id="hp-chk-catalog">{% if hp_use_catalog %}&#10003;{% endif %}</span>
                             <span>Use Catalog</span>
-                        </button>
+                        </a>
                         {% if has_nsfw_boards %}
                         <div class="hp-menu-sep"></div>
-                        <button type="button" class="hp-menu-item" id="hp-opt-ws" onclick="toggleWorksafeOnly();">
-                            <span class="hp-menu-check" id="hp-chk-ws"></span>
+                        <a class="hp-menu-item" id="hp-opt-ws"
+                           href="{% url 'board:set_prefs' %}?ws={% if hp_ws_only %}0{% else %}1{% endif %}&amp;next={{ request.get_full_path|urlencode }}"
+                           onclick="toggleWorksafeOnly(); return false;">
+                            <span class="hp-menu-check" id="hp-chk-ws">{% if hp_ws_only %}&#10003;{% endif %}</span>
                             <span>Worksafe Only</span>
-                        </button>
+                        </a>
                         {% endif %}
                     </div>
-                </div>
+                </details>
             </div>
 
             {% if board_columns %}
@@ -122,14 +130,14 @@
                 {% for col in board_columns %}
                 <div class="hp-board-col">
                     {% for cat in col %}
-                    <div class="hp-cat-group" data-nsfw="{% if cat.is_nsfw %}1{% else %}0{% endif %}">
+                    <div class="hp-cat-group{% if hp_ws_only and cat.is_nsfw %} hp-nsfw-hidden{% endif %}" data-nsfw="{% if cat.is_nsfw %}1{% else %}0{% endif %}">
                         <h3 class="hp-cat-title">
                             {{ cat.name }}{% if cat.is_nsfw %}<span class="hp-nsfw-tag">(NSFW)</span>{% endif %}
                         </h3>
                         <ul class="hp-board-list">
                             {% for b in cat.boards %}
-                            <li data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
-                                <a href="{% url 'board:index' b.uri %}"
+                            <li{% if hp_ws_only and b.effective_is_nsfw %} class="hp-nsfw-hidden"{% endif %} data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
+                                <a href="{% if hp_use_catalog %}{% url 'board:catalog' b.uri %}{% else %}{% url 'board:index' b.uri %}{% endif %}"
                                    data-index-url="{% url 'board:index' b.uri %}"
                                    data-catalog-url="{% url 'board:catalog' b.uri %}"
                                    class="hp-board-link"
@@ -156,7 +164,7 @@
             <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
                 <h2>{{ box.title }}</h2>
                 {% if box.is_dismissible %}
-                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                    <button type="button" class="hp-box-close js-only" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
                 {% endif %}
             </div>
             <div class="hp-box-content">{{ box.content_html }}</div>
@@ -168,8 +176,8 @@
         <section class="hp-box" id="hp-popular-box">
             <div class="hp-box-bar">
                 <h2>{{ hp_config.popular_threads_title }}</h2>
-                <div class="hp-menu-wrap">
-                    <button type="button" class="hp-menu-btn" id="hp-pop-options-btn" aria-expanded="false" onclick="toggleHpMenu('hp-pop-options-menu', this);">options &#9662;</button>
+                <details class="hp-menu-wrap" id="hp-pop-options-details">
+                    <summary class="hp-menu-btn" id="hp-pop-options-btn">options &#9662;</summary>
                     <div class="hp-menu-dropdown" id="hp-pop-options-menu">
                         <a class="hp-menu-item" href="?{% if is_framed %}framed=1&amp;{% endif %}pop_filter=all&amp;pop_sort={{ pop_sort }}">
                             <span class="hp-menu-check">{% if pop_filter == 'all' %}&#10003;{% endif %}</span>
@@ -195,7 +203,7 @@
                             <span>Sort by Recent Bump</span>
                         </a>
                     </div>
-                </div>
+                </details>
             </div>
 
             {% if popular_threads %}
@@ -234,7 +242,7 @@
             <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
                 <h2>{{ box.title }}</h2>
                 {% if box.is_dismissible %}
-                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                    <button type="button" class="hp-box-close js-only" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
                 {% endif %}
             </div>
             <div class="hp-box-content">{{ box.content_html }}</div>
@@ -273,7 +281,7 @@
             <div class="hp-box-bar{% if box.header_style == 'highlight' %} highlight{% endif %}">
                 <h2>{{ box.title }}</h2>
                 {% if box.is_dismissible %}
-                    <button type="button" class="hp-box-close" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
+                    <button type="button" class="hp-box-close js-only" title="Dismiss" aria-label="Dismiss" onclick="dismissHpBox('hp-custom-box-{{ box.id }}');">&times;</button>
                 {% endif %}
             </div>
             <div class="hp-box-content">{{ box.content_html }}</div>
@@ -301,13 +309,7 @@
 
     <!-- Bottom-Right Corner Style Selector (defaults to Yotsuba B / Burichan) -->
     <div class="hp-style-corner">
-        <label for="hp-style-selector">Style:</label>
-        <select id="hp-style-selector" class="style-selector" onchange="changeBoardStyle(this.value);">
-            <option value="burichan">Yotsuba B</option>
-            <option value="futaba">Yotsuba</option>
-            <option value="tomorrow">Tomorrow (Dark)</option>
-            <option value="headline">Headline (Kareha)</option>
-        </select>
+        {% include 'board/style_selector_partial.html' with select_id="hp-style-selector" %}
     </div>
 
     <script>
@@ -332,7 +334,7 @@
                 }
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=34';
                 }
                 document.querySelectorAll('.style-selector').forEach(function(el) {
                     el.value = styleName;
@@ -361,27 +363,22 @@
                 }
             });
 
-            window.toggleHpMenu = function(menuId, btn) {
-                var menu = document.getElementById(menuId);
-                if (!menu) return;
-                var wasOpen = menu.classList.contains('open');
-                document.querySelectorAll('.hp-menu-dropdown.open').forEach(function(el) {
-                    el.classList.remove('open');
-                });
-                if (!wasOpen) {
-                    menu.classList.add('open');
-                    if (btn) btn.setAttribute('aria-expanded', 'true');
-                } else if (btn) {
-                    btn.setAttribute('aria-expanded', 'false');
-                }
-            };
-
             document.addEventListener('click', function(ev) {
-                if (!ev.target.closest('.hp-menu-wrap')) {
-                    document.querySelectorAll('.hp-menu-dropdown.open').forEach(function(el) {
-                        el.classList.remove('open');
-                    });
-                }
+                document.querySelectorAll('details.hp-menu-wrap[open]').forEach(function(el) {
+                    if (!el.contains(ev.target)) {
+                        el.removeAttribute('open');
+                    }
+                });
+            });
+
+            document.querySelectorAll('details.hp-menu-wrap').forEach(function(det) {
+                det.addEventListener('toggle', function() {
+                    if (det.open) {
+                        document.querySelectorAll('details.hp-menu-wrap[open]').forEach(function(other) {
+                            if (other !== det) other.removeAttribute('open');
+                        });
+                    }
+                });
             });
 
             window.dismissHpBox = function(boxId) {

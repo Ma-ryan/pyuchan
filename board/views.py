@@ -236,6 +236,20 @@ def require_staff_permission(perm: str):
 
 
 def get_safe_redirect(request, fallback_url: str):
+    next_url = (request.POST.get('next') or request.GET.get('next') or '').strip()
+    if (
+        next_url
+        and next_url.startswith('/')
+        and not next_url.startswith('//')
+        and '\\' not in next_url
+        and url_has_allowed_host_and_scheme(
+            next_url,
+            allowed_hosts={request.get_host()},
+            require_https=request.is_secure(),
+        )
+    ):
+        return redirect(next_url)
+
     referer = request.META.get('HTTP_REFERER')
     if referer and url_has_allowed_host_and_scheme(
         referer,
@@ -244,6 +258,39 @@ def get_safe_redirect(request, fallback_url: str):
     ):
         return redirect(referer)
     return redirect(fallback_url)
+
+
+VALID_STYLE_CHOICES = frozenset({'burichan', 'futaba', 'tomorrow', 'headline'})
+
+
+def set_preferences(request):
+    """
+    Server-side UI preference switcher so users without JavaScript can switch
+    themes (pyuchan_style), toggle homepage Catalog/Worksafe/Frames modes, and
+    toggle Frames sidebar directories.
+    """
+    params = request.POST if request.method == 'POST' else request.GET
+    response = get_safe_redirect(request, '/')
+
+    max_age = 365 * 24 * 60 * 60
+    secure_cookie = (not settings.DEBUG) and request.is_secure()
+
+    style = (params.get('style') or '').strip().lower()
+    if style in VALID_STYLE_CHOICES:
+        response.set_cookie('pyuchan_style', style, max_age=max_age, path='/', samesite='Lax', secure=secure_cookie)
+
+    for param_name, cookie_name in (
+        ('frames', 'pyuchan_frames'),
+        ('catalog', 'pyuchan_hp_catalog'),
+        ('ws', 'pyuchan_hp_ws'),
+        ('dirs', 'pyuchan_frames_dirs'),
+    ):
+        val = (params.get(param_name) or '').strip()
+        if val in ('0', '1'):
+            response.set_cookie(cookie_name, val, max_age=max_age, path='/', samesite='Lax', secure=secure_cookie)
+
+    response['Cache-Control'] = 'no-store'
+    return response
 
 
 def favicon_view(request):
@@ -261,8 +308,10 @@ def robots_txt(request):
         "User-agent: *",
         "Disallow: /admin/",
         "Disallow: /captcha/",
+        "Disallow: /prefs/",
         "Disallow: /appeal/",
         "Disallow: /*/mod/",
+        "Disallow: /*/post/",
         "Disallow: /*/delete/",
         "Disallow: /*/report/",
     ]
@@ -394,6 +443,13 @@ def _resolve_custom_index_path() -> Path:
 def root_index(request):
     record_active_visitor(get_client_ip(request))
     hp_config = HomepageConfig.get_solo()
+
+    if (
+        hp_config.enable_frames
+        and request.GET.get('framed') != '1'
+        and request.COOKIES.get('pyuchan_frames') == '1'
+    ):
+        return redirect('board:frames')
 
     if hp_config.homepage_mode == 'redirect_first_board':
         first_board = Board.objects.filter(is_hidden=False, staff_only=False).order_by('uri').first()
@@ -876,6 +932,26 @@ def thread_updates(request, uri, thread_id):
     }), thread.board)
 
 
+def post_actions(request, uri, post_id):
+    """
+    No-JS fallback page for per-post Delete, File-Only Delete, Report, and
+    (for authorized staff) Public Notice / Ban actions.
+    """
+    board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
+
+    post = get_object_or_404(Post.objects.select_related('thread', 'board'), id=post_id, board=board)
+    resp = render(request, 'board/post_actions.html', {
+        'board': board,
+        'post': post,
+        'can_mod_board': user_can_moderate_board(request.user, board),
+        'can_global_ban': user_can_issue_global_ban(request.user),
+    })
+    return _mark_private_if_staff_only(resp, board)
+
+
 @require_POST
 def report_post(request, uri):
     board = get_object_or_404(Board, uri=uri)
@@ -1165,6 +1241,7 @@ def mod_ban_user(request, uri):
         expires = timezone.now() + delta
         dur_str = f"{duration_val} {unit}"
 
+    thread_deleted = False
     with transaction.atomic():
         post = get_object_or_404(
             Post.objects.select_for_update().select_related('thread'),
@@ -1220,6 +1297,7 @@ def mod_ban_user(request, uri):
                 for reply in thread.posts.all():
                     delete_post_media(reply)
                 thread.delete()
+                thread_deleted = True
                 log_staff_action(
                     staff_user=request.user,
                     action='delete_thread',
@@ -1243,6 +1321,8 @@ def mod_ban_user(request, uri):
                     ip_hash=p_ip
                 )
 
+    if thread_deleted:
+        return redirect('board:index', uri=board.uri)
     return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
 
 
@@ -1504,6 +1584,11 @@ def board_index(request, uri, page=1):
     if board.is_captcha_required(is_thread=True):
         _, captcha_token = generate_captcha_challenge()
 
+    reply_requires_captcha = board.is_captcha_required(is_thread=False)
+    reply_captcha_token = ""
+    if board.is_kareha and reply_requires_captcha:
+        _, reply_captcha_token = generate_captcha_challenge()
+
     kareha_thread_index = []
     if board.is_kareha:
         dir_cap = min(board.max_pages * board.effective_threads_per_page, 150) if board.max_pages > 0 else 150
@@ -1537,7 +1622,8 @@ def board_index(request, uri, page=1):
         'has_next_page': has_next_page,
         'form': form,
         'captcha_token': captcha_token,
-        'reply_requires_captcha': board.is_captcha_required(is_thread=False),
+        'reply_requires_captcha': reply_requires_captcha,
+        'reply_captcha_token': reply_captcha_token,
         'board_announcement_html': render_homepage_text(board.announcement) if board.announcement else '',
         'board_rules_html': render_homepage_text(board.rules) if board.rules else '',
         'can_mod_board': user_can_moderate_board(request.user, board),

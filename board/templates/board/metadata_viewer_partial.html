@@ -4,7 +4,7 @@
     <div class="media-meta-panel">
         <div class="media-meta-head">
             <strong>{{ post.image_metadata.source|default:"Image Metadata" }}</strong>
-            <span class="media-meta-actions">
+            <span class="media-meta-actions js-only">
                 {% if post.image_metadata.prompt %}
                     <button type="button" class="media-meta-copy-btn" data-copy-target="prompt">Copy Prompt</button>
                 {% endif %}

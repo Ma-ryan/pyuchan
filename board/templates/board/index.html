@@ -93,7 +93,7 @@
                              alt="CAPTCHA"
                              style="vertical-align: middle; cursor: pointer; border: 1px solid #aaa; margin: 0 4px; height: 38px; width: auto;"
                              onclick="refreshCaptcha()">
-                        <a href="javascript:void(0);" onclick="refreshCaptcha()" style="font-size: 8.5pt; color: #af0a0f;">Click to refresh.</a>
+                        <a href="javascript:void(0);" class="js-only" onclick="refreshCaptcha()" style="font-size: 8.5pt; color: #af0a0f;">Click to refresh.</a>
                         {% if form.captcha.errors %}
                             <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.captcha.errors.0 }}</div>
                         {% endif %}
@@ -201,8 +201,8 @@
                                     <img src="{{ item.op.thumbnail_url }}" alt="No. {{ item.op.post_num }}">
                                 </summary>
                                 <div>
-                                    <span class="close-video-btn">[Close Video]</span>
-                                    <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                                    <span class="close-video-btn js-only">[Close Video]</span>
+                                    <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
                                     <video controls loop class="inline-video">
                                         <source src="{{ item.op.image.url }}">
                                     </video>
@@ -224,7 +224,7 @@
                 {% endif %}
 
                 <div class="op-meta">
-                    <a href="javascript:void(0);" class="qol-btn hide-post-btn" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[−]</a>
+                    <a href="javascript:void(0);" class="qol-btn hide-post-btn js-only" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[−]</a>
                     <input type="checkbox" name="delete_post" value="{{ item.op.id }}">
                     {% if item.op.subject %}<span class="post-subject">{{ item.op.subject }}</span>{% endif %}
 
@@ -242,7 +242,7 @@
                     {{ item.op.created_at|post_date }}
                     <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num" data-num="{{ item.op.post_num }}">No. {{ item.op.post_num }}</a>
                     [<a href="{% url 'board:thread' board.uri item.thread.id %}">Reply</a>]
-                    [<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}">Watch</a>]
+                    <span class="js-only">[<a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ item.thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}" data-op-num="{{ item.op.post_num }}" data-url="{% url 'board:thread' board.uri item.thread.id %}" data-title="{{ item.op.subject|default:item.op.content|truncatechars:50 }}">Watch</a>]</span>
 
                     {% if item.thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
                     {% if item.thread.is_locked %} <strong>[Locked]</strong>{% endif %}
@@ -261,8 +261,8 @@
 
                     {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
                         <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                            {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Ban</a>]{% endif %}
-                            {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}');">Warn</a>]{% endif %}
+                            {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#ban" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Ban</a>]{% endif %}
+                            {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#warn" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Warn</a>]{% endif %}
                         </span>
                     {% endif %}
                 </div>
@@ -280,7 +280,7 @@
                 <div class="omitted-notice">
                     {{ item.omitted_count }} post{{ item.omitted_count|pluralize }} omitted.
                     <a href="{% url 'board:thread' board.uri item.thread.id %}">Click here to view</a>
-                    [<a href="javascript:void(0);" class="expand-thread-btn" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}">Expand</a>]
+                    <span class="js-only">[<a href="javascript:void(0);" class="expand-thread-btn" data-board="{{ board.uri }}" data-thread-id="{{ item.thread.id }}">Expand</a>]</span>
                 </div>
             {% endif %}
 
@@ -329,14 +329,7 @@
                             {% if user.is_staff and can_mod_board and perms.board.delete_post %}
                                 <input type="submit" value="Staff Delete" formaction="{% url 'board:mod_delete' board.uri %}" class="staff-btn">
                             {% endif %}
-                            <label style="margin-left: 8px;">Style:
-                                <select id="style-selector" class="style-selector" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
-                                    <option value="burichan">Yotsuba B</option>
-                                    <option value="futaba">Yotsuba</option>
-                                    <option value="tomorrow">Tomorrow (Dark)</option>
-                                    <option value="headline">Headline (Kareha)</option>
-                                </select>
-                            </label>
+                            {% include 'board/style_selector_partial.html' with select_id="style-selector" wrapper_style="margin-left: 8px;" %}
                         </td>
                     </tr>
                     <tr>

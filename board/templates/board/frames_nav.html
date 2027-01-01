@@ -1,11 +1,11 @@
-{% load static %}
+{% load static board_tags %}{% active_board_style as current_style %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <title>{{ hp_config.site_title }} - Navigation</title>
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=32">
-    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=2">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -14,12 +14,12 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=32';
+                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=34';
             }
         })();
     </script>
 </head>
-<body class="hp-nav-body">
+<body class="hp-nav-body{% if frames_show_dirs %} hp-show-dirs{% endif %}">
     <div class="hp-nav-logo">
         <a href="/?framed=1" target="main" title="{{ hp_config.site_title }}">
             {% if hp_config.site_logo %}
@@ -39,23 +39,23 @@
     </div>
 
     <div class="hp-nav-controls">
-        <div>[<a href="javascript:void(0);" id="nav-remove-frames" onclick="removeFrames(); return false;">Remove Frames</a>]</div>
-        <div>[<a href="javascript:void(0);" id="nav-toggle-dirs" onclick="toggleDirectories(); return false;">Show Directories</a>]</div>
+        <div>[<a href="{% url 'board:set_prefs' %}?frames=0&amp;next=/" target="_top" id="nav-remove-frames" onclick="removeFrames(); return false;">Remove Frames</a>]</div>
+        <div>[<a href="{% url 'board:set_prefs' %}?dirs={% if frames_show_dirs %}0{% else %}1{% endif %}&amp;next={% url 'board:frames_nav' %}" id="nav-toggle-dirs" onclick="toggleDirectories(); return false;">{% if frames_show_dirs %}Hide Directories{% else %}Show Directories{% endif %}</a>]</div>
         {% if has_nsfw_boards %}
-        <div>[<a href="javascript:void(0);" id="nav-toggle-ws" onclick="toggleWorksafe(); return false;">Show Worksafe Only</a>]</div>
+        <div>[<a href="{% url 'board:set_prefs' %}?ws={% if hp_ws_only %}0{% else %}1{% endif %}&amp;next={% url 'board:frames_nav' %}" id="nav-toggle-ws" onclick="toggleWorksafe(); return false;">{% if hp_ws_only %}Show All Boards{% else %}Show Worksafe Only{% endif %}</a>]</div>
         {% endif %}
     </div>
 
     {% for sec in nav_sections %}
-    <div class="hp-nav-section" data-section-id="{{ sec.id }}" data-nsfw="{% if sec.is_nsfw %}1{% else %}0{% endif %}">
-        <div class="hp-nav-cat-bar" onclick="toggleNavSection('{{ sec.id }}');">
+    <details class="hp-nav-section{% if hp_ws_only and sec.is_nsfw %} hp-nsfw-hidden{% endif %}" data-section-id="{{ sec.id }}" data-nsfw="{% if sec.is_nsfw %}1{% else %}0{% endif %}" open>
+        <summary class="hp-nav-cat-bar">
             <span>{{ sec.name }}{% if sec.is_nsfw %} <span class="hp-nsfw-tag">(NSFW)</span>{% endif %}</span>
-            <span class="hp-nav-cat-toggle" id="toggle-{{ sec.id }}">&minus;</span>
-        </div>
+            <span class="hp-nav-cat-toggle" aria-hidden="true"></span>
+        </summary>
         <ul class="hp-nav-list" id="list-{{ sec.id }}">
             {% for b in sec.boards %}
-            <li data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
-                <a href="{% url 'board:index' b.uri %}"
+            <li{% if hp_ws_only and b.effective_is_nsfw %} class="hp-nsfw-hidden"{% endif %} data-nsfw="{% if b.effective_is_nsfw %}1{% else %}0{% endif %}">
+                <a href="{% if hp_use_catalog %}{% url 'board:catalog' b.uri %}{% else %}{% url 'board:index' b.uri %}{% endif %}"
                    data-index-url="{% url 'board:index' b.uri %}"
                    data-catalog-url="{% url 'board:catalog' b.uri %}"
                    class="hp-nav-board-link"
@@ -64,7 +64,7 @@
             </li>
             {% endfor %}
         </ul>
-    </div>
+    </details>
     {% empty %}
     <p class="hp-empty-note">No boards yet.</p>
     {% endfor %}
@@ -89,7 +89,7 @@
                 if (!styleMap[styleName]) styleName = 'burichan';
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=34';
                 }
             }
 
@@ -122,8 +122,11 @@
             };
 
             function applyPrefs() {
-                var showDirs = false;
-                try { showDirs = localStorage.getItem('pyuchan_nav_dirs') === '1'; } catch (e) {}
+                var showDirs = readCookie('pyuchan_frames_dirs') === '1';
+                try {
+                    if (localStorage.getItem('pyuchan_nav_dirs') === '1') showDirs = true;
+                    else if (localStorage.getItem('pyuchan_nav_dirs') === '0') showDirs = false;
+                } catch (e) {}
                 document.body.classList.toggle('hp-show-dirs', showDirs);
                 var dirBtn = document.getElementById('nav-toggle-dirs');
                 if (dirBtn) dirBtn.textContent = showDirs ? 'Hide Directories' : 'Show Directories';
@@ -150,9 +153,10 @@
             }
 
             window.toggleDirectories = function() {
-                var current = false;
-                try { current = localStorage.getItem('pyuchan_nav_dirs') === '1'; } catch (e) {}
-                try { localStorage.setItem('pyuchan_nav_dirs', current ? '0' : '1'); } catch (e) {}
+                var current = document.body.classList.contains('hp-show-dirs');
+                var next = current ? '0' : '1';
+                writeCookie('pyuchan_frames_dirs', next);
+                try { localStorage.setItem('pyuchan_nav_dirs', next); } catch (e) {}
                 applyPrefs();
             };
 
@@ -165,15 +169,6 @@
                 }
             };
 
-            window.toggleNavSection = function(secId) {
-                var list = document.getElementById('list-' + secId);
-                var icon = document.getElementById('toggle-' + secId);
-                if (!list) return;
-                var collapsed = list.classList.toggle('collapsed');
-                if (icon) icon.innerHTML = collapsed ? '+' : '&minus;';
-                try { localStorage.setItem('pyuchan_nav_col_' + secId, collapsed ? '1' : '0'); } catch (e) {}
-            };
-
             if (prefChannel) {
                 prefChannel.onmessage = function() {
                     applyPrefs();
@@ -181,16 +176,16 @@
             }
 
             document.addEventListener('DOMContentLoaded', function() {
-                document.querySelectorAll('.hp-nav-section').forEach(function(sec) {
+                document.querySelectorAll('details.hp-nav-section').forEach(function(sec) {
                     var secId = sec.getAttribute('data-section-id');
                     try {
                         if (localStorage.getItem('pyuchan_nav_col_' + secId) === '1') {
-                            var list = document.getElementById('list-' + secId);
-                            var icon = document.getElementById('toggle-' + secId);
-                            if (list) list.classList.add('collapsed');
-                            if (icon) icon.textContent = '+';
+                            sec.removeAttribute('open');
                         }
                     } catch (e) {}
+                    sec.addEventListener('toggle', function() {
+                        try { localStorage.setItem('pyuchan_nav_col_' + secId, sec.open ? '0' : '1'); } catch (e) {}
+                    });
                 });
                 applyPrefs();
             });

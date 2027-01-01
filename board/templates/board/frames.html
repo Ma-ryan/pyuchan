@@ -1,4 +1,4 @@
-{% load static %}
+{% load static board_tags %}{% active_board_style as current_style %}
 <!DOCTYPE html>
 <html lang="en" class="frames-html">
 <head>
@@ -6,8 +6,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ hp_config.site_title }}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/burichan.css' %}?v=32">
-    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=1">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=2">
     <script>
         (function() {
             var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -16,7 +16,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=32';
+                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=34';
             }
         })();
     </script>
@@ -38,7 +38,7 @@
                 if (!styleMap[styleName]) styleName = 'burichan';
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=34';
                 }
             }
 

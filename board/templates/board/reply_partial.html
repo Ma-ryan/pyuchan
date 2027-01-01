@@ -2,7 +2,7 @@
 <div class="reply-container" id="p{{ item.post.post_num }}">
     <div class="reply">
         <div class="reply-meta">
-            <a href="javascript:void(0);" class="qol-btn hide-post-btn" data-hide-type="post" data-hide-key="{{ board.uri }}:p{{ item.post.post_num }}" data-hide-label="Post No. {{ item.post.post_num }}" title="Hide post">[−]</a>
+            <a href="javascript:void(0);" class="qol-btn hide-post-btn js-only" data-hide-type="post" data-hide-key="{{ board.uri }}:p{{ item.post.post_num }}" data-hide-label="Post No. {{ item.post.post_num }}" title="Hide post">[−]</a>
             <input type="checkbox" name="delete_post" value="{{ item.post.id }}">
             {% if item.post.subject %}<span class="post-subject">{{ item.post.subject }}</span>{% endif %}
 
@@ -42,8 +42,8 @@
 
             {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
                 <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                    {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Ban</a>]{% endif %}
-                    {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Warn</a>]{% endif %}
+                    {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#ban" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Ban</a>]{% endif %}
+                    {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#warn" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Warn</a>]{% endif %}
                 </span>
             {% endif %}
         </div>
@@ -64,8 +64,8 @@
                             <img src="{{ item.post.thumbnail_url }}" alt="No. {{ item.post.post_num }}">
                         </summary>
                         <div>
-                            <span class="close-video-btn">[Close Video]</span>
-                            <label class="video-loop-label"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                            <span class="close-video-btn js-only">[Close Video]</span>
+                            <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
                             <video controls loop class="inline-video">
                                 <source src="{{ item.post.image.url }}">
                             </video>

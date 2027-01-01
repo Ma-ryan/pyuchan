@@ -49,10 +49,10 @@
             {% endif %}
 
             <span class="k-deletebutton">
-                [<a href="javascript:void(0);" onclick="openKarehaDelModal({{ item.post.id }}, {{ item.post.post_num }}, {% if item.post.image %}true{% else %}false{% endif %});">Del</a>]
+                [<a href="{% url 'board:post_actions' board.uri item.post.id %}" onclick="openKarehaDelModal({{ item.post.id }}, {{ item.post.post_num }}, {% if item.post.image %}true{% else %}false{% endif %}); return false;">Del</a>]
                 {% if is_staff and can_mod_board %}
-                    {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Ban</a>]{% endif %}
-                    {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}');">Warn</a>]{% endif %}
+                    {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#ban" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Ban</a>]{% endif %}
+                    {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#warn" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Warn</a>]{% endif %}
                 {% endif %}
             </span>
         </h3>

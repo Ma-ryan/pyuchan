@@ -18,6 +18,7 @@ urlpatterns = [
     path('<slug:uri>/archive.json', api.api_archive, name='api_archive'),
 
     # Utility endpoints
+    path('prefs/', views.set_preferences, name='set_prefs'),
     path('captcha/', views.captcha_image, name='captcha_image'),
     path('bans/', views.public_bans, name='public_bans'),
     path('appeal/<int:ban_id>/', views.submit_ban_appeal, name='submit_ban_appeal'),
@@ -32,7 +33,8 @@ urlpatterns = [
     path('<slug:uri>/res/<int:thread_id>/', views.thread_detail, name='thread'),
     path('<slug:uri>/res/<int:thread_id>/updates/', views.thread_updates, name='thread_updates'),
 
-    # Post deletion and reporting
+    # Post deletion, reporting, and no-JS post actions
+    path('<slug:uri>/post/<int:post_id>/actions/', views.post_actions, name='post_actions'),
     path('<slug:uri>/delete/', views.delete_post_view, name='delete_post'),
     path('<slug:uri>/report/', views.report_post, name='report_post'),
 

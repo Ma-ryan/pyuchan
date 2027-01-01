@@ -3,8 +3,10 @@
 
 {% block title %}/{{ board.uri }}/ - {% if posts and posts.0.post.subject %}{{ posts.0.post.subject }}{% else %}{{ board.title }}{% endif %} - {{ site_title }}{% endblock %}
 
+{% block body_attrs %} class="kareha-page" data-kareha-look="{% active_board_style %}"{% endblock %}
+
 {% block extra_head %}
-<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=6">
+<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=7">
 <script>
     (function() {
         var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -46,25 +48,19 @@
         {% csrf_token %}
         <button type="submit">{% if thread.is_locked %}Unlock{% else %}Lock{% endif %}</button>
     </form>
-    <button type="button" onclick="document.getElementById('moveThreadModal').showModal();">Move</button>
-</div>
-
-<dialog id="moveThreadModal" style="border: 1px solid #555; padding: 12px; font-size: 9pt; background: #eaedf0;">
-    <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}">
-        {% csrf_token %}
-        <div style="font-weight: bold; margin-bottom: 6px;">Move Thread to Another Board</div>
-        <p style="margin: 4px 0 8px 0;">Select target board:</p>
-        <select name="target_board_uri" id="target_board_uri" style="margin-bottom: 12px;" required>
-            {% for b in move_target_boards %}
-                <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}{% if b.staff_only %} [Staff]{% endif %}{% if b.is_hidden %} [Unlisted]{% endif %}</option>
-            {% endfor %}
-        </select>
-        <div>
+    <details class="mod-move-details" style="display: inline-block; margin-left: 4px; vertical-align: middle;">
+        <summary style="cursor: pointer; display: inline-block; padding: 1px 6px; border: 1px solid #888; background: #eee; color: #000; font-size: 8.5pt;">Move</summary>
+        <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}" style="display: inline-block; margin-left: 4px;">
+            {% csrf_token %}
+            <select name="target_board_uri" required style="font-size: 8.5pt;">
+                {% for b in move_target_boards %}
+                    <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}{% if b.staff_only %} [Staff]{% endif %}{% if b.is_hidden %} [Unlisted]{% endif %}</option>
+                {% endfor %}
+            </select>
             <button type="submit">Move Thread</button>
-            <button type="button" onclick="document.getElementById('moveThreadModal').close();">Cancel</button>
-        </div>
-    </form>
-</dialog>
+        </form>
+    </details>
+</div>
 {% endif %}
 
 <div id="k-posts">
@@ -80,7 +76,7 @@
                 {% if thread.is_archived %} <small>[Archived]</small>{% endif %}
             </h2>
             <div class="k-threadnavigation">
-                <a href="javascript:void(0);" class="qol-btn watch-thread-btn" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">[Watch]</a>
+                <a href="javascript:void(0);" class="qol-btn watch-thread-btn js-only" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">[Watch]</a>
                 <a href="{% url 'board:rules' board.uri %}">[Rules]</a>
             </div>
         </div>
@@ -128,10 +124,10 @@
                     {% endif %}
 
                     <span class="k-deletebutton">
-                        [<a href="javascript:void(0);" onclick="openKarehaDelModal({{ op_item.post.id }}, {{ op_item.post.post_num }}, {% if op_item.post.image %}true{% else %}false{% endif %});">Del</a>]
+                        [<a href="{% url 'board:post_actions' board.uri op_item.post.id %}" onclick="openKarehaDelModal({{ op_item.post.id }}, {{ op_item.post.post_num }}, {% if op_item.post.image %}true{% else %}false{% endif %}); return false;">Del</a>]
                         {% if user.is_staff and can_mod_board %}
-                            {% if perms.board.add_ban %}[<a href="javascript:void(0);" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Ban</a>]{% endif %}
-                            {% if perms.board.change_post %}[<a href="javascript:void(0);" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}');">Warn</a>]{% endif %}
+                            {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#ban" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Ban</a>]{% endif %}
+                            {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#warn" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Warn</a>]{% endif %}
                         {% endif %}
                     </span>
                 </h3>
@@ -178,19 +174,15 @@
         <!-- Live Auto-Updater Bar -->
         {% if view_mode == 'all' or view_mode == 'l50' %}
         <div class="k-updater-bar" id="updater-bar">
-            [<a href="javascript:void(0);" id="update-thread-btn">Update</a>]
-            <label style="margin-left: 6px; user-select: none;">
-                <input type="checkbox" id="auto-update-cb" checked> Auto
-            </label>
-            <span id="update-timer" style="margin-left: 8px;"></span>
+            <span class="js-only">
+                [<a href="javascript:void(0);" id="update-thread-btn">Update</a>]
+                <label style="margin-left: 6px; user-select: none;">
+                    <input type="checkbox" id="auto-update-cb" checked> Auto
+                </label>
+                <span id="update-timer" style="margin-left: 8px;"></span>
+            </span>
             <span style="float: right;">
-                Look:
-                <select class="style-selector k-look-select" onchange="changeBoardStyle(this.value);" style="font-size: 8.5pt;">
-                    <option value="headline">Headline (Kareha)</option>
-                    <option value="burichan">Yotsuba B</option>
-                    <option value="futaba">Yotsuba</option>
-                    <option value="tomorrow">Tomorrow (Dark)</option>
-                </select>
+                {% include 'board/style_selector_partial.html' with label="Look:" extra_class="k-look-select" %}
             </span>
         </div>
         {% endif %}
@@ -250,7 +242,7 @@
                                     {% endif %}
                                     {{ form.email }}
                                     <input type="submit" value="Reply">
-                                    <small style="margin-left: 6px;">
+                                    <small class="js-only" style="margin-left: 6px;">
                                         <a href="javascript:void(0);" onclick="toggleKarehaOpts(this);">More options...</a>
                                     </small>
                                 </td>
@@ -275,7 +267,7 @@
                                          alt="CAPTCHA"
                                          style="vertical-align: middle; cursor: pointer; border: 1px solid #999; margin: 0 4px; height: 34px; width: auto;"
                                          onclick="refreshCaptcha()">
-                                    <small><a href="javascript:void(0);" onclick="refreshCaptcha()">Refresh</a></small>
+                                    <small class="js-only"><a href="javascript:void(0);" onclick="refreshCaptcha()">Refresh</a></small>
                                     {% if form.captcha.errors %}
                                         <div style="color: #af0a0f; font-size: 8.5pt;">{{ form.captcha.errors.0 }}</div>
                                     {% endif %}
