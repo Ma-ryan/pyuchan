@@ -17,7 +17,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         const clone = postBox.cloneNode(true);
         clone.id = '';
-        clone.querySelectorAll('.post-backlinks, .mod-controls, input[type="checkbox"]').forEach(el => el.remove());
+        clone.querySelectorAll('.post-backlinks, .mod-controls, .media-meta-dropdown, input[type="checkbox"]').forEach(el => el.remove());
 
         const previewWrapper = document.createElement('div');
         previewWrapper.className = 'post-hover-preview';

@@ -27,6 +27,7 @@ from .conf import (
     MAX_THREAD_POSTS,
     PLAYABLE_AUDIO_EXTENSIONS,
     REPLY_COOLDOWN_SECONDS,
+    STRIP_IMAGE_METADATA,
     THREAD_COOLDOWN_SECONDS,
     THREADS_PER_PAGE,
 )
@@ -296,6 +297,16 @@ class Board(models.Model):
     allow_audio = models.BooleanField(default=True, help_text="Permit audio / tracker uploads.")
     allow_archives = models.BooleanField(default=True, help_text="Permit archive uploads (ZIP, RAR, 7z, etc.).")
     allow_documents = models.BooleanField(default=True, help_text="Permit document uploads (PDF, TXT, torrent).")
+    strip_metadata = models.BooleanField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Losslessly strip EXIF/XMP/comment metadata from uploaded images (Unknown = inherit global STRIP_IMAGE_METADATA; No = preserve original metadata).",
+    )
+    show_metadata_viewer = models.BooleanField(
+        default=False,
+        help_text="Display a collapsible metadata viewer dropdown on posts with image metadata (Automatic1111/Forge, ComfyUI, NovelAI, EXIF). Set 'Strip metadata' to No on this board so newly uploaded images retain their metadata.",
+    )
     allowed_extensions = models.CharField(
         max_length=255,
         blank=True,
@@ -417,6 +428,12 @@ class Board(models.Model):
         if self.allow_empty_comment_with_file is not None:
             return bool(self.allow_empty_comment_with_file)
         return bool(ALLOW_EMPTY_COMMENT_WITH_FILE)
+
+    @property
+    def effective_strip_metadata(self) -> bool:
+        if self.strip_metadata is not None:
+            return bool(self.strip_metadata)
+        return bool(STRIP_IMAGE_METADATA)
 
     @property
     def effective_allowed_extensions(self) -> list[str]:
@@ -592,6 +609,7 @@ class Post(models.Model):
     image_width = models.PositiveIntegerField(null=True, blank=True)
     image_height = models.PositiveIntegerField(null=True, blank=True)
     media_duration = models.FloatField(null=True, blank=True)
+    image_metadata = models.JSONField(null=True, blank=True, default=None)
 
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 

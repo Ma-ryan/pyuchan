@@ -30,6 +30,7 @@ from .conf import (
     MAX_BODY_LENGTH,
     MAX_CROSS_MENTIONS_PER_POST,
     MAX_FILE_SIZE,
+    STRIP_IMAGE_METADATA,
     THREADS_PER_PAGE,
     DEFAULT_ANONYMOUS_NAME,
     THREAD_COOLDOWN_SECONDS,
@@ -46,7 +47,8 @@ from .image_meta import (
     strip_png_metadata,
     strip_webp_metadata,
 )
-from .jxl import strip_jxl_metadata
+from .jxl import strip_jxl_metadata, validate_jxl_before_decode
+from .media_metadata import extract_image_metadata
 from .models import Ban, BanAppeal, Board, HomepageConfig, Post, Thread, Report, BannedFile, WordFilter, AuditLog
 from .tasks import process_post_media_task
 from .tripcode import MAX_NAME_LENGTH, parse_name_field
@@ -506,6 +508,7 @@ def delete_post_media(post: Post) -> None:
     post.image_width = None
     post.image_height = None
     post.media_duration = None
+    post.image_metadata = None
     post.is_file_deleted = True
 
     # Persist cleared references to the database immediately
@@ -518,6 +521,7 @@ def delete_post_media(post: Post) -> None:
         image_width=None,
         image_height=None,
         media_duration=None,
+        image_metadata=None,
         is_file_deleted=True
     )
 
@@ -643,7 +647,20 @@ def prepare_raw_upload(uploaded_file, board: Board | None = None):
     check_banned_file_hash(raw_hash)
 
     if ext in ALLOWED_IMAGE_EXTENSIONS:
-        cleaned_data = _strip_static_image_metadata(raw_data, ext)
+        should_strip = board.effective_strip_metadata if board is not None else bool(STRIP_IMAGE_METADATA)
+        if should_strip:
+            cleaned_data = _strip_static_image_metadata(raw_data, ext)
+        else:
+            # Preserve original bytes/metadata verbatim, but still enforce synchronous
+            # image and JXL dimension/header verification.
+            try:
+                if ext == '.jxl':
+                    validate_jxl_before_decode(raw_data, Image.MAX_IMAGE_PIXELS)
+                with Image.open(io.BytesIO(raw_data)) as img:
+                    img.verify()
+            except Exception:
+                raise ValidationError("The uploaded file is not a valid or supported image.")
+            cleaned_data = raw_data
     else:
         cleaned_data = raw_data
 
@@ -795,12 +812,19 @@ def create_post(
         original_filename = ""
         file_hash = ""
         file_size = 0
+        image_metadata = None
 
         if file:
             clean_image, original_filename, file_hash, file_size = prepare_raw_upload(file, board=board_cfg)
             check_banned_file_hash(file_hash)
             if ip:
                 check_duplicate_file_hash(ip, file_hash)
+            if not board_cfg.effective_strip_metadata:
+                ext = os.path.splitext(clean_image.name)[1].lower()
+                if ext in ALLOWED_IMAGE_EXTENSIONS:
+                    clean_image.seek(0)
+                    image_metadata = extract_image_metadata(clean_image.read(), ext)
+                    clean_image.seek(0)
 
         with transaction.atomic():
             board = Board.objects.select_for_update().get(id=board_id)
@@ -864,6 +888,7 @@ def create_post(
                 file_size=file_size,
                 image_width=None,
                 image_height=None,
+                image_metadata=image_metadata,
                 is_spoiler=bool(is_spoiler and file and board.allow_spoilers),
                 capcode=capcode if (is_staff and capcode in ('mod', 'admin')) else 'none',
             )

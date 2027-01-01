@@ -128,6 +128,8 @@ def api_boards(request):
                 "text_only": 0 if b.effective_allow_files else 1,
                 "require_file_on_op": 1 if (b.effective_allow_files and b.require_file_on_op) else 0,
                 "spoilers": 1 if (b.effective_allow_files and b.allow_spoilers) else 0,
+                "strip_metadata": 1 if b.effective_strip_metadata else 0,
+                "metadata_viewer": 1 if b.show_metadata_viewer else 0,
                 "archive": 1 if b.effective_enable_archive else 0,
                 "cooldowns": {
                     "threads": b.effective_thread_cooldown_seconds,

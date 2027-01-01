@@ -234,6 +234,38 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     });
 
+    // --- 4. Metadata Viewer Copy Buttons ---
+    document.addEventListener('click', (e) => {
+        const btn = e.target.closest('.media-meta-copy-btn');
+        if (!btn) return;
+        e.preventDefault();
+        const panel = btn.closest('.media-meta-panel');
+        const fieldName = btn.getAttribute('data-copy-target');
+        const target = panel && fieldName ? panel.querySelector(`[data-meta-field="${fieldName}"]`) : null;
+        if (!target) return;
+        const text = target.textContent || '';
+        const origLabel = btn.textContent;
+        const showCopied = () => {
+            btn.textContent = 'Copied!';
+            setTimeout(() => { btn.textContent = origLabel; }, 1400);
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            navigator.clipboard.writeText(text).then(showCopied).catch(() => {});
+        } else {
+            try {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                document.execCommand('copy');
+                ta.remove();
+                showCopied();
+            } catch (err) {}
+        }
+    });
+
     applyHiding(document);
     renderWatcher();
 });

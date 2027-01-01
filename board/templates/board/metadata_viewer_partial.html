@@ -1,0 +1,46 @@
+{% if board.show_metadata_viewer and post.image and post.image_metadata %}
+<details class="media-meta-dropdown">
+    <summary class="media-meta-summary">[Metadata: {{ post.image_metadata.source|default:"Image" }}]</summary>
+    <div class="media-meta-panel">
+        <div class="media-meta-head">
+            <strong>{{ post.image_metadata.source|default:"Image Metadata" }}</strong>
+            <span class="media-meta-actions">
+                {% if post.image_metadata.prompt %}
+                    <button type="button" class="media-meta-copy-btn" data-copy-target="prompt">Copy Prompt</button>
+                {% endif %}
+                {% if post.image_metadata.raw %}
+                    <button type="button" class="media-meta-copy-btn" data-copy-target="raw">Copy Raw</button>
+                {% endif %}
+            </span>
+        </div>
+        {% if post.image_metadata.prompt %}
+            <div class="media-meta-section">
+                <div class="media-meta-label">Prompt</div>
+                <div class="media-meta-prompt" data-meta-field="prompt">{{ post.image_metadata.prompt }}</div>
+            </div>
+        {% endif %}
+        {% if post.image_metadata.negative_prompt %}
+            <div class="media-meta-section">
+                <div class="media-meta-label">Negative Prompt</div>
+                <div class="media-meta-prompt media-meta-neg" data-meta-field="negative">{{ post.image_metadata.negative_prompt }}</div>
+            </div>
+        {% endif %}
+        {% if post.image_metadata.params %}
+            <div class="media-meta-grid">
+                {% for pair in post.image_metadata.params %}
+                    <span class="media-meta-chip">
+                        <span class="media-meta-key">{{ pair.0 }}:</span>
+                        <span class="media-meta-val">{{ pair.1 }}</span>
+                    </span>
+                {% endfor %}
+            </div>
+        {% endif %}
+        {% if post.image_metadata.raw %}
+            <details class="media-meta-raw-details">
+                <summary>Raw Metadata</summary>
+                <pre class="media-meta-raw" data-meta-field="raw">{{ post.image_metadata.raw }}</pre>
+            </details>
+        {% endif %}
+    </div>
+</details>
+{% endif %}

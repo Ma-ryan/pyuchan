@@ -171,6 +171,9 @@
             <ul>
                 {% if board.allow_files %}
                     <li>Supported file types: {{ board.effective_file_summary }}. Maximum file size: <strong>{{ board.effective_max_file_size_display }}</strong>.</li>
+                    {% if not board.effective_strip_metadata %}
+                        <li>Image metadata stripping is <strong>disabled</strong> on this board &mdash; EXIF/metadata in uploaded files will be preserved.</li>
+                    {% endif %}
                 {% else %}
                     <li>Text-only board &mdash; file uploads are disabled.</li>
                 {% endif %}
@@ -235,6 +238,7 @@
                         <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
                     {% endif %}
                 </div>
+                {% include 'board/metadata_viewer_partial.html' with post=op_item.post board=board %}
                 <div class="op-media">
                     {% if op_item.post.is_video %}
                         <details class="inline-media">

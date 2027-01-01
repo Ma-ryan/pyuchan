@@ -676,3 +676,47 @@ body.kareha-page .code-block {
     margin: 12px 0;
     text-align: center;
 }
+
+/* Kareha Metadata Viewer Alignment & Palette Sync */
+#k-posts .media-meta-dropdown {
+    margin: 0.35em 1em 0.25em 2.7em;
+    font-family: sans-serif;
+}
+
+#k-posts .media-meta-summary {
+    color: var(--k-link);
+}
+
+#k-posts .media-meta-summary:hover {
+    color: var(--k-link-hover);
+}
+
+#k-posts .media-meta-panel {
+    background: var(--k-bg);
+    border-color: var(--k-box-border-bottom);
+    color: var(--k-text);
+}
+
+#k-posts .media-meta-head {
+    background: var(--k-box-bg);
+    border-bottom: 2px solid var(--k-accent);
+    color: var(--k-text);
+}
+
+#k-posts .media-meta-label,
+#k-posts .media-meta-key {
+    color: var(--k-muted);
+}
+
+#k-posts .media-meta-chip,
+#k-posts .media-meta-raw {
+    background: var(--k-code-bg);
+    border-color: var(--k-code-border);
+    color: var(--k-text);
+}
+
+#k-posts .media-meta-copy-btn {
+    background: var(--k-input-bg);
+    border-color: var(--k-box-border-bottom);
+    color: var(--k-text);
+}

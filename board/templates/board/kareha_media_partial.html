@@ -1,4 +1,5 @@
 {% if post.image %}
+{% include 'board/metadata_viewer_partial.html' with post=post board=board %}
 <div class="{% if is_op %}op-media{% else %}reply-media{% endif %} k-media">
     {% if post.is_video %}
         <details class="inline-media">

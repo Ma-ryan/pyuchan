@@ -84,7 +84,9 @@
                                 Enabled &mdash; {{ board.effective_file_summary }}<br>
                                 Max file size: <strong>{{ board.effective_max_file_size_display }}</strong> |
                                 File required for new threads: <strong>{% if board.require_file_on_op %}Yes{% else %}No (text-only OPs allowed){% endif %}</strong> |
-                                Spoiler images: <strong>{% if board.allow_spoilers %}Allowed{% else %}Disabled{% endif %}</strong>
+                                Spoiler images: <strong>{% if board.allow_spoilers %}Allowed{% else %}Disabled{% endif %}</strong> |
+                                Image metadata stripping: <strong>{% if board.effective_strip_metadata %}Enabled (lossless){% else %}Disabled (EXIF/metadata preserved){% endif %}</strong> |
+                                Metadata viewer: <strong>{% if board.show_metadata_viewer %}Enabled{% else %}Disabled{% endif %}</strong>
                             {% else %}
                                 <strong>Disabled</strong> (text-only board)
                             {% endif %}

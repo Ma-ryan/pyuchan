@@ -15,6 +15,7 @@ from .conf import (
     THUMB_WEBP_QUALITY,
 )
 from .jxl import validate_jxl_before_decode
+from .media_metadata import extract_image_metadata
 from .models import Post
 
 # Protect worker memory from decompression floods
@@ -68,7 +69,7 @@ def process_post_media_task(post_id: int):
     Enforces strict demuxer pinning, protocol sandboxing, and subprocess timeouts.
     """
     try:
-        post = Post.objects.get(id=post_id)
+        post = Post.objects.select_related('board').get(id=post_id)
     except Post.DoesNotExist:
         return
 
@@ -163,7 +164,11 @@ def process_post_media_task(post_id: int):
                 thumb_filename = f"{post.file_hash[:16]}_thumb{thumb_ext}"
                 post.thumbnail.save(thumb_filename, ContentFile(thumb_io.getvalue()), save=False)
 
-        post.save(update_fields=['thumbnail', 'image_width', 'image_height', 'media_duration'])
+            if post.image_metadata is None and not post.board.effective_strip_metadata:
+                with open(filepath, "rb") as mf:
+                    post.image_metadata = extract_image_metadata(mf.read(), post.file_ext)
+
+        post.save(update_fields=['thumbnail', 'image_width', 'image_height', 'media_duration', 'image_metadata'])
 
     except Exception:
         # Purge corrupt media on unhandled failure. Route through

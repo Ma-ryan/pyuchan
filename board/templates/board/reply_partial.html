@@ -56,6 +56,7 @@
                     <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
                 {% endif %}
             </div>
+            {% include 'board/metadata_viewer_partial.html' with post=item.post board=board %}
             <div class="reply-media">
                 {% if item.post.is_video %}
                     <details class="inline-media">

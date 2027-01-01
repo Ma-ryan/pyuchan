@@ -2,7 +2,7 @@
 {% load static board_tags %}
 
 {% block extra_head %}
-<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=5">
+<link rel="stylesheet" href="{% static 'board/css/kareha.css' %}?v=6">
 <script>
     (function() {
         var m = document.cookie.match(/(?:^|; )pyuchan_style=([^;]+)/);
@@ -50,6 +50,7 @@
                 {% if board.effective_allow_files %}
                     <p>Supported file types: {{ board.effective_file_summary }}. Maximum file size: <strong>{{ board.effective_max_file_size_display }}</strong>.
                     {% if board.require_file_on_op %}A file is required to start a new thread.{% endif %}
+                    {% if not board.effective_strip_metadata %}Image metadata stripping is <strong>disabled</strong> on this board (EXIF/metadata preserved).{% endif %}
                     {% if board.forced_anonymity %}Forced anonymity is active.{% endif %}
                     See <a href="{% url 'board:rules' board.uri %}">full board rules &amp; limits</a>.</p>
                 {% else %}

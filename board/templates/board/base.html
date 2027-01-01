@@ -19,7 +19,7 @@
     <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
     <!-- Dynamic Style Selector: Checks cookie, falls back to board default (Yotsuba B / Headline) -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% elif board and board.effective_default_style == 'headline' %}headline.css{% else %}burichan.css{% endif %}?v=32">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{% if board and board.effective_default_style == 'futaba' %}futaba.css{% elif board and board.effective_default_style == 'tomorrow' %}tomorrow.css{% elif board and board.effective_default_style == 'headline' %}headline.css{% else %}burichan.css{% endif %}?v=33">
     <script>
         (function() {
             var boardDefault = "{% if board %}{{ board.effective_default_style }}{% else %}burichan{% endif %}";
@@ -30,7 +30,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=32';
+                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=33';
             }
         })();
     </script>
@@ -145,11 +145,11 @@
         }
     </script>
     <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
-    <script src="{% static 'board/js/backlinks.js' %}?v=6"></script>
+    <script src="{% static 'board/js/backlinks.js' %}?v=7"></script>
     <script src="{% static 'board/js/image_expansion.js' %}?v=3"></script>
     <script src="{% static 'board/js/quick_reply.js' %}?v=10"></script>
     <script src="{% static 'board/js/thread_updater.js' %}?v=5"></script>
-    <script src="{% static 'board/js/board_qol.js' %}?v=1"></script>
+    <script src="{% static 'board/js/board_qol.js' %}?v=2"></script>
     <script>
         (function() {
             var styleBaseUrl = "{% static 'board/css/' %}";
@@ -163,7 +163,7 @@
                 }
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=32';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=33';
                 }
                 if (document.body && document.body.classList.contains('kareha-page')) {
                     document.body.setAttribute('data-kareha-look', styleName);

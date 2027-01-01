@@ -616,7 +616,7 @@ class BoardAdmin(admin.ModelAdmin):
     list_display = ('uri', 'title', 'layout', 'category', 'display_order', 'is_nsfw', 'is_hidden', 'staff_only', 'allow_files', 'bump_limit', 'max_pages', 'last_post_number')
     list_display_links = ('uri', 'title')
     list_editable = ('layout', 'category', 'display_order', 'is_nsfw', 'is_hidden', 'staff_only', 'bump_limit', 'max_pages')
-    list_filter = ('layout', 'category', 'is_nsfw', 'is_hidden', 'staff_only', 'forced_anonymity', 'allow_files', 'default_style')
+    list_filter = ('layout', 'category', 'is_nsfw', 'is_hidden', 'staff_only', 'forced_anonymity', 'allow_files', 'strip_metadata', 'show_metadata_viewer', 'default_style')
     list_select_related = ('category',)
     search_fields = ('uri', 'title', 'subtitle', 'rules')
     filter_horizontal = ('moderators',)
@@ -646,6 +646,8 @@ class BoardAdmin(admin.ModelAdmin):
                 'allow_audio',
                 'allow_archives',
                 'allow_documents',
+                'strip_metadata',
+                'show_metadata_viewer',
                 'allowed_extensions',
                 'max_file_size_mb',
                 'max_body_length',

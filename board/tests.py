@@ -2540,3 +2540,259 @@ class PyuchanSecurityAndBugTests(TestCase):
             )
         self.assertEqual(r_post.status_code, 302)
         self.assertTrue(Post.objects.filter(board=mod_board, content="Staff reply works").exists())
+
+    # --- 21. Per-Board Metadata Stripping Override ---
+
+    def test_per_board_metadata_stripping_global_override(self):
+        """Boards inherit global STRIP_IMAGE_METADATA and can disable or force stripping individually."""
+        raw_jpeg = _make_jpeg_with_exif()
+        self.assertIn(b"SecretCameraMake", raw_jpeg)
+
+        # 1. Default board (strip_metadata=None) inherits global True -> strips EXIF
+        self.board_a.strip_metadata = None
+        self.board_a.save(update_fields=["strip_metadata"])
+        self.assertTrue(self.board_a.effective_strip_metadata)
+        clean_file_a, _, _, _ = prepare_raw_upload(
+            SimpleUploadedFile("cam.jpg", raw_jpeg, content_type="image/jpeg"),
+            board=self.board_a,
+        )
+        self.assertNotIn(b"SecretCameraMake", clean_file_a.read())
+
+        # 2. Board with strip_metadata=False preserves original EXIF/bytes byte-for-byte
+        photo_board = Board.objects.create(
+            uri="p",
+            title="Photography",
+            strip_metadata=False,
+        )
+        self.assertFalse(photo_board.effective_strip_metadata)
+        kept_file, _, _, kept_size = prepare_raw_upload(
+            SimpleUploadedFile("cam.jpg", raw_jpeg, content_type="image/jpeg"),
+            board=photo_board,
+        )
+        kept_bytes = kept_file.read()
+        self.assertEqual(kept_bytes, raw_jpeg)
+        self.assertIn(b"SecretCameraMake", kept_bytes)
+        self.assertEqual(kept_size, len(raw_jpeg))
+
+        # Corrupt images and JXL bombs are STILL rejected when strip_metadata=False
+        with self.assertRaises(ValidationError):
+            prepare_raw_upload(
+                SimpleUploadedFile("corrupt.jpg", b"not-a-real-jpeg", content_type="image/jpeg"),
+                board=photo_board,
+            )
+
+        # 3. Global STRIP_IMAGE_METADATA=False is inherited by strip_metadata=None,
+        #    while an explicit strip_metadata=True board still strips EXIF!
+        self.board_b.strip_metadata = True
+        self.board_b.save(update_fields=["strip_metadata"])
+        with patch("board.models.STRIP_IMAGE_METADATA", False), patch("board.services.STRIP_IMAGE_METADATA", False):
+            self.assertFalse(self.board_a.effective_strip_metadata)
+            self.assertTrue(self.board_b.effective_strip_metadata)
+
+            inherited_file, _, _, _ = prepare_raw_upload(
+                SimpleUploadedFile("cam2.jpg", raw_jpeg, content_type="image/jpeg"),
+                board=self.board_a,
+            )
+            self.assertEqual(inherited_file.read(), raw_jpeg)
+
+            forced_strip_file, _, _, _ = prepare_raw_upload(
+                SimpleUploadedFile("cam3.jpg", raw_jpeg, content_type="image/jpeg"),
+                board=self.board_b,
+            )
+            self.assertNotIn(b"SecretCameraMake", forced_strip_file.read())
+
+        # 4. Board index blotter, /rules/, and /boards.json accurately reflect strip_metadata
+        r_p_idx = self.client.get(reverse("board:index", args=[photo_board.uri]))
+        self.assertContains(r_p_idx, "Image metadata stripping is <strong>disabled</strong>")
+        r_a_idx = self.client.get(reverse("board:index", args=[self.board_a.uri]))
+        self.assertNotContains(r_a_idx, "Image metadata stripping is <strong>disabled</strong>")
+
+        r_p_rules = self.client.get(reverse("board:rules", args=[photo_board.uri]))
+        self.assertContains(r_p_rules, "Disabled (EXIF/metadata preserved)")
+        r_a_rules = self.client.get(reverse("board:rules", args=[self.board_a.uri]))
+        self.assertContains(r_a_rules, "Enabled (lossless)")
+
+        boards_map = {b["board"]: b for b in self.client.get(reverse("board:api_boards")).json()["boards"]}
+        self.assertEqual(boards_map["p"]["strip_metadata"], 0)
+        self.assertEqual(boards_map["a"]["strip_metadata"], 1)
+
+    # --- 22. Per-Board Image Metadata Viewer (A1111 / Forge / ComfyUI / EXIF) ---
+
+    def test_metadata_viewer_a1111_forge_comfyui_and_board_toggle(self):
+        """Metadata viewer extracts and renders A1111/Forge, ComfyUI, and EXIF cleanly only when enabled and present."""
+        import json as _json
+        from PIL import PngImagePlugin
+        from board.media_metadata import extract_image_metadata
+
+        # Helper to build a PNG with arbitrary tEXt chunks
+        def _png_with_chunks(w, h, chunks: dict[str, str]) -> bytes:
+            im = Image.new("RGB", (w, h), (40, 90, 160))
+            info = PngImagePlugin.PngInfo()
+            for k, v in chunks.items():
+                info.add_text(k, v)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG", pnginfo=info)
+            return buf.getvalue()
+
+        # 1. Forge / Automatic1111 PNG with quoted commas and an XSS probe in the prompt
+        forge_params = (
+            'masterpiece, 1girl, <script>alert("xss")</script>, sakura\n'
+            "Negative prompt: lowres, bad anatomy\n"
+            'Steps: 28, Sampler: DPM++ 2M, Schedule type: Karras, CFG scale: 6.5, '
+            'Distilled CFG Scale: 3.5, Seed: 424242, Size: 832x1216, '
+            'Model: flux1Dev_fp8, Lora hashes: "anime_v1: 1234abcd, detail: 9876fedc", '
+            "Version: f2.0.1v1.10.1-previous-500"
+        )
+        forge_png = _png_with_chunks(20, 20, {"parameters": forge_params})
+        parsed_forge = extract_image_metadata(forge_png, ".png")
+        self.assertIsNotNone(parsed_forge)
+        self.assertEqual(parsed_forge["format"], "a1111")
+        self.assertEqual(parsed_forge["source"], "Forge / WebUI")
+        self.assertIn("sakura", parsed_forge["prompt"])
+        self.assertEqual(parsed_forge["negative_prompt"], "lowres, bad anatomy")
+        forge_kv = dict(parsed_forge["params"])
+        self.assertEqual(forge_kv["Model"], "flux1Dev_fp8")
+        self.assertEqual(forge_kv["Steps"], "28")
+        self.assertEqual(forge_kv["Lora hashes"], "anime_v1: 1234abcd, detail: 9876fedc")
+
+        # 2. Automatic1111 inside JPEG EXIF UserComment (UTF-16BE with UNICODE\0 prefix)
+        a1111_params = (
+            "cyberpunk skyline at night\n"
+            "Negative prompt: blurry\n"
+            "Steps: 20, Sampler: Euler a, CFG scale: 7, Seed: 999, Size: 512x512, Model: sd15"
+        )
+        jpg_im = Image.new("RGB", (22, 22), (80, 40, 120))
+        jpg_exif = jpg_im.getexif()
+        jpg_exif.get_ifd(0x8769)[0x9286] = b"UNICODE\x00" + a1111_params.encode("utf-16-be")
+        jpg_buf = io.BytesIO()
+        jpg_im.save(jpg_buf, format="JPEG", exif=jpg_exif.tobytes())
+        parsed_jpg = extract_image_metadata(jpg_buf.getvalue(), ".jpg")
+        self.assertIsNotNone(parsed_jpg)
+        self.assertEqual(parsed_jpg["source"], "Automatic1111")
+        self.assertEqual(parsed_jpg["prompt"], "cyberpunk skyline at night")
+        self.assertEqual(dict(parsed_jpg["params"])["Seed"], "999")
+
+        # 3. ComfyUI PNG graph (`prompt` chunk)
+        comfy_graph = {
+            "4": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": "illustriousXL_v1.safetensors"}},
+            "10": {"class_type": "LoraLoader", "inputs": {"lora_name": "inkStyle.safetensors", "strength_model": 0.8, "model": ["4", 0], "clip": ["4", 1]}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "ink wash landscape, mountains", "clip": ["10", 1]}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "watermark, text", "clip": ["10", 1]}},
+            "5": {"class_type": "EmptyLatentImage", "inputs": {"width": 1024, "height": 1024, "batch_size": 1}},
+            "3": {
+                "class_type": "KSampler",
+                "inputs": {
+                    "model": ["10", 0],
+                    "positive": ["6", 0],
+                    "negative": ["7", 0],
+                    "latent_image": ["5", 0],
+                    "seed": 777123,
+                    "steps": 30,
+                    "cfg": 5.5,
+                    "sampler_name": "dpmpp_2m_sde",
+                    "scheduler": "karras",
+                    "denoise": 1.0,
+                },
+            },
+        }
+        comfy_png = _png_with_chunks(24, 24, {"prompt": _json.dumps(comfy_graph)})
+        parsed_comfy = extract_image_metadata(comfy_png, ".png")
+        self.assertIsNotNone(parsed_comfy)
+        self.assertEqual(parsed_comfy["format"], "comfyui")
+        self.assertEqual(parsed_comfy["source"], "ComfyUI")
+        self.assertEqual(parsed_comfy["prompt"], "ink wash landscape, mountains")
+        self.assertEqual(parsed_comfy["negative_prompt"], "watermark, text")
+        comfy_kv = dict(parsed_comfy["params"])
+        self.assertEqual(comfy_kv["Model"], "illustriousXL_v1.safetensors")
+        self.assertEqual(comfy_kv["Sampler"], "dpmpp_2m_sde")
+        self.assertEqual(comfy_kv["Size"], "1024x1024")
+        self.assertIn("inkStyle.safetensors", comfy_kv["LoRAs"])
+
+        # 4. Plain PNG without metadata & Orientation-only JPEG return None (no dropdown!)
+        plain_png = _make_png_bytes(18, 18)
+        self.assertIsNone(extract_image_metadata(plain_png, ".png"))
+
+        orient_im = Image.new("RGB", (16, 16), (10, 20, 30))
+        orient_exif = orient_im.getexif()
+        orient_exif[0x0112] = 6
+        orient_buf = io.BytesIO()
+        orient_im.save(orient_buf, format="JPEG", exif=orient_exif.tobytes())
+        self.assertIsNone(extract_image_metadata(orient_buf.getvalue(), ".jpg"))
+
+        # 5. End-to-end rendering on a board with strip_metadata=False & show_metadata_viewer=True
+        ai_board = Board.objects.create(
+            uri="ai",
+            title="AI Art",
+            strip_metadata=False,
+            show_metadata_viewer=True,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+        with tempfile.TemporaryDirectory() as tmp_media:
+            with override_settings(MEDIA_ROOT=tmp_media), patch("board.services.check_ip_reputation"):
+                op = create_post(
+                    board_id=ai_board.id,
+                    subject="Forge showcase",
+                    content="Check generation info",
+                    file=SimpleUploadedFile("forge.png", forge_png, content_type="image/png"),
+                    ip="198.51.100.250",
+                )
+                rep_comfy = create_post(
+                    board_id=ai_board.id,
+                    thread_id=op.thread_id,
+                    content="Comfy reply",
+                    file=SimpleUploadedFile("comfy.png", comfy_png, content_type="image/png"),
+                    ip="198.51.100.251",
+                )
+                rep_plain = create_post(
+                    board_id=ai_board.id,
+                    thread_id=op.thread_id,
+                    content="Plain PNG no meta",
+                    file=SimpleUploadedFile("plain.png", plain_png, content_type="image/png"),
+                    ip="198.51.100.252",
+                )
+
+                self.assertIsNotNone(op.image_metadata)
+                self.assertIsNotNone(rep_comfy.image_metadata)
+                self.assertIsNone(rep_plain.image_metadata)
+
+                # Thread page renders dropdowns ONLY for OP (Forge) and Comfy reply (2 dropdowns, NOT 3!)
+                r_thread = self.client.get(reverse("board:thread", args=[ai_board.uri, op.thread_id]))
+                self.assertEqual(r_thread.status_code, 200)
+                self.assertEqual(r_thread.content.decode().count('class="media-meta-dropdown"'), 2)
+                self.assertContains(r_thread, "[Metadata: Forge / WebUI]")
+                self.assertContains(r_thread, "[Metadata: ComfyUI]")
+                self.assertContains(r_thread, "illustriousXL_v1.safetensors")
+                # XSS payload in prompt is safely HTML-escaped
+                self.assertNotContains(r_thread, '<script>alert("xss")</script>')
+                self.assertContains(r_thread, "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;")
+
+                # Kareha layout renders the metadata dropdown cleanly too
+                ai_board.layout = "kareha"
+                ai_board.save(update_fields=["layout"])
+                r_k_thread = self.client.get(reverse("board:thread", args=[ai_board.uri, op.thread_id]))
+                self.assertEqual(r_k_thread.content.decode().count('class="media-meta-dropdown"'), 2)
+                self.assertContains(r_k_thread, "[Metadata: ComfyUI]")
+
+                # Turning show_metadata_viewer=False hides all dropdowns immediately
+                ai_board.show_metadata_viewer = False
+                ai_board.save(update_fields=["show_metadata_viewer"])
+                r_off = self.client.get(reverse("board:thread", args=[ai_board.uri, op.thread_id]))
+                self.assertNotContains(r_off, 'class="media-meta-dropdown"')
+
+                # /boards.json & /rules/ reflect metadata_viewer toggle
+                ai_board.show_metadata_viewer = True
+                ai_board.save(update_fields=["show_metadata_viewer"])
+                boards_map = {b["board"]: b for b in self.client.get(reverse("board:api_boards")).json()["boards"]}
+                self.assertEqual(boards_map["ai"]["metadata_viewer"], 1)
+                self.assertEqual(boards_map["a"]["metadata_viewer"], 0)
+                r_rules = self.client.get(reverse("board:rules", args=[ai_board.uri]))
+                self.assertContains(r_rules, "Metadata viewer: <strong>Enabled</strong>")
+
+                # Deleting post media clears cached image_metadata
+                with self.captureOnCommitCallbacks(execute=True):
+                    delete_post_media(rep_comfy)
+                rep_comfy.refresh_from_db()
+                self.assertIsNone(rep_comfy.image_metadata)
