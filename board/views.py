@@ -1,10 +1,12 @@
-from datetime import timedelta
+from datetime import timedelta, timezone as py_timezone
+from email.utils import format_datetime
 from functools import wraps
 import ipaddress
 import os
 from pathlib import Path
 import re
 from urllib.parse import urlencode
+from xml.sax.saxutils import escape as xml_escape
 
 from django.conf import settings
 from django.contrib import messages
@@ -33,6 +35,8 @@ from .conf import (
     CLIENT_IP_HEADER,
     CUSTOM_HOMEPAGE_PATH,
     DEFAULT_BAN_DURATION_DAYS,
+    ENABLE_OVERBOARD,
+    ENABLE_RSS_FEEDS,
     MAX_BAN_DURATION_DAYS,
     MAX_THREAD_UPDATES_BATCH,
     SEARCH_RESULTS_PER_PAGE,
@@ -44,10 +48,22 @@ from .conf import (
 )
 from .dnsbl import ProxyBlockedException
 from .forms import PostForm
-from .models import Board, BoardCategory, HomepageConfig, Thread, Post, Ban, BanAppeal, BannedFile
+from .models import (
+    Ban,
+    BanAppeal,
+    BannedFile,
+    Board,
+    BoardCategory,
+    HomepageConfig,
+    Post,
+    PostAttachment,
+    PosterNote,
+    Thread,
+)
 from .parser import parse_post_content, build_quote_resolver_map
 from .services import (
     ban_matches_ip,
+    compute_poster_id,
     create_post,
     create_post_report,
     delete_post_media,
@@ -55,6 +71,8 @@ from .services import (
     get_homepage_stats,
     get_scoped_board_ids,
     hash_ip,
+    purge_posts_by_ip_hash,
+    recalculate_thread_bump,
     record_active_visitor,
     render_homepage_text,
     sanitize_homepage_url,
@@ -75,6 +93,98 @@ from .services import (
 
 MAX_DELETION_PASSWORD_LENGTH = 32
 MAX_CATALOG_THREADS = 500
+OWN_POSTS_COOKIE = 'pyuchan_own_posts'
+MAX_OWN_POSTS_TRACKED = 60
+_HEX64_RE = re.compile(r'^[0-9a-f]{64}$')
+_XML_ILLEGAL_RE = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]')
+_DOSSIER_VIEW_PERMS = (
+    'board.view_posternote',
+    'board.add_posternote',
+    'board.delete_posternote',
+    'board.view_post',
+    'board.change_post',
+    'board.delete_post',
+    'board.add_ban',
+    'board.view_ban',
+)
+
+
+def _safe_xml_text(text: str) -> str:
+    return xml_escape(_XML_ILLEGAL_RE.sub('', text or ''))
+
+
+def _user_can_view_dossier(user) -> bool:
+    if not user or not user.is_authenticated or not user.is_staff:
+        return False
+    if user.is_superuser:
+        return True
+    return any(user.has_perm(p) for p in _DOSSIER_VIEW_PERMS)
+
+
+def _parse_own_posts_cookie(request, board_uri: str | None = None) -> set[int] | set[tuple[str, int]]:
+    raw = (request.COOKIES.get(OWN_POSTS_COOKIE) or '').strip()
+    pairs: set[tuple[str, int]] = set()
+    if raw:
+        for token in raw.split(',')[:MAX_OWN_POSTS_TRACKED * 2]:
+            if ':' not in token:
+                continue
+            b_uri, p_str = token.split(':', 1)
+            if b_uri and _is_ascii_digits(p_str) and len(p_str) <= 9:
+                pairs.add((b_uri.lower(), int(p_str)))
+    if board_uri is not None:
+        target = board_uri.lower()
+        return {p_num for b_u, p_num in pairs if b_u == target}
+    return pairs
+
+
+def _append_own_post_cookie(request, response, board_uri: str, post_num: int) -> None:
+    raw = (request.COOKIES.get(OWN_POSTS_COOKIE) or '').strip()
+    ordered = []
+    seen = set()
+    for token in raw.split(','):
+        token = token.strip()
+        if not token or ':' not in token:
+            continue
+        b_u, p_s = token.split(':', 1)
+        if b_u and _is_ascii_digits(p_s) and len(p_s) <= 9:
+            norm = f"{b_u.lower()}:{int(p_s)}"
+            if norm not in seen:
+                seen.add(norm)
+                ordered.append(norm)
+    new_entry = f"{board_uri.lower()}:{int(post_num)}"
+    if new_entry in seen:
+        ordered.remove(new_entry)
+    ordered.append(new_entry)
+    ordered = ordered[-MAX_OWN_POSTS_TRACKED:]
+    secure_cookie = (not settings.DEBUG) and request.is_secure()
+    response.set_cookie(
+        OWN_POSTS_COOKIE,
+        ",".join(ordered),
+        max_age=365 * 24 * 60 * 60,
+        path='/',
+        samesite='Lax',
+        secure=secure_cookie,
+    )
+
+
+def _poster_id_for_post(post: Post, board: Board) -> dict | None:
+    if not board.enable_poster_ids:
+        return None
+    if post.capcode and post.capcode != 'none':
+        return None
+    return compute_poster_id(post.thread_id, post.ip_hash)
+
+
+def _compute_thread_page(thread: Thread) -> int:
+    if thread.is_archived:
+        return 0
+    board = thread.board
+    ahead = Thread.objects.filter(board=board, is_archived=False).filter(
+        Q(is_sticky__gt=thread.is_sticky)
+        | Q(is_sticky=thread.is_sticky, last_bumped__gt=thread.last_bumped)
+        | Q(is_sticky=thread.is_sticky, last_bumped=thread.last_bumped, id__gt=thread.id)
+    ).count()
+    return (ahead // max(1, board.effective_threads_per_page)) + 1
 
 
 def _is_ascii_digits(val: str) -> bool:
@@ -307,6 +417,7 @@ def robots_txt(request):
     lines = [
         "User-agent: *",
         "Disallow: /admin/",
+        "Disallow: /mod/",
         "Disallow: /captcha/",
         "Disallow: /prefs/",
         "Disallow: /appeal/",
@@ -316,6 +427,216 @@ def robots_txt(request):
         "Disallow: /*/report/",
     ]
     return HttpResponse("\n".join(lines) + "\n", content_type="text/plain; charset=utf-8")
+
+
+def overboard(request, page=1):
+    """
+    Aggregates freshly bumped non-archived threads across all public boards
+    (strictly excluding is_hidden and staff_only boards). 100% no-JS compatible.
+    """
+    if not ENABLE_OVERBOARD:
+        raise Http404("Overboard is disabled.")
+    record_active_visitor(get_client_ip(request))
+
+    ws_only = request.GET.get('ws') == '1'
+    filter_board = (request.GET.get('board') or '').strip().lower()
+
+    public_boards = list(
+        Board.objects.filter(is_hidden=False, staff_only=False)
+        .select_related('category')
+        .order_by('uri')
+    )
+    qs = Thread.objects.filter(
+        is_archived=False,
+        board__is_hidden=False,
+        board__staff_only=False,
+    ).select_related('board', 'board__category').order_by('-last_bumped', '-id')
+
+    if ws_only:
+        qs = qs.filter(board__is_nsfw=False).exclude(board__category__is_nsfw=True)
+    if filter_board:
+        qs = qs.filter(board__uri=filter_board)
+
+    try:
+        page_num = int(page)
+    except (ValueError, TypeError):
+        page_num = 1
+    if page_num < 1:
+        raise Http404("Page does not exist.")
+
+    paginator = Paginator(qs, THREADS_PER_PAGE)
+    try:
+        page_obj = paginator.page(page_num)
+    except EmptyPage:
+        if page_num > 1:
+            raise Http404("Page does not exist.")
+        page_obj = paginator.page(1)
+
+    threads_on_page = list(page_obj)
+    thread_ids = [t.id for t in threads_on_page]
+    ops_dict = {
+        p.thread_id: p
+        for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+        .select_related('board')
+        .prefetch_related('attachments', 'backlinks__board')
+    } if thread_ids else {}
+
+    own_pairs = _parse_own_posts_cookie(request, None)
+
+    items = []
+    for t in threads_on_page:
+        op = ops_dict.get(t.id)
+        if not op:
+            continue
+        b = t.board
+        replies = list(
+            t.posts.filter(is_op=False)
+            .select_related('board')
+            .prefetch_related('attachments', 'backlinks__board')
+            .order_by('-post_num')[:3]
+        )
+        replies.reverse()
+        batch = [op] + replies
+        local_map, cross_map, valid_boards = build_quote_resolver_map(batch, b.uri)
+        own_nums = {p_n for b_u, p_n in own_pairs if b_u == b.uri.lower()}
+        total_replies = max(0, t.post_count - 1)
+        items.append({
+            'board': b,
+            'thread': t,
+            'op': op,
+            'op_poster_id': _poster_id_for_post(op, b),
+            'op_is_own': op.post_num in own_nums,
+            'op_backlinks': _visible_backlinks(op, b.id),
+            'op_content': parse_post_content(
+                op.content,
+                board_uri=b.uri,
+                op_post_num=op.post_num,
+                local_map=local_map,
+                cross_map=cross_map,
+                valid_boards=valid_boards,
+                own_post_nums=own_nums,
+            ),
+            'reply_count': total_replies,
+            'omitted_count': max(0, total_replies - len(replies)),
+            'replies': [
+                {
+                    'post': r,
+                    'poster_id': _poster_id_for_post(r, b),
+                    'is_own': r.post_num in own_nums,
+                    'content': parse_post_content(
+                        r.content,
+                        board_uri=b.uri,
+                        op_post_num=op.post_num,
+                        local_map=local_map,
+                        cross_map=cross_map,
+                        valid_boards=valid_boards,
+                        own_post_nums=own_nums,
+                    ),
+                    'backlinks': _visible_backlinks(r, b.id),
+                }
+                for r in replies
+            ],
+        })
+
+    return render(request, 'board/overboard.html', {
+        'board': None,
+        'overboard_items': items,
+        'page_obj': page_obj,
+        'public_boards': public_boards,
+        'ws_only': ws_only,
+        'filter_board': filter_board,
+    })
+
+
+def _render_rss_response(request, *, title: str, link: str, description: str, threads: list[Thread], private: bool = False) -> HttpResponse:
+    thread_ids = [t.id for t in threads]
+    op_map = {
+        p.thread_id: p
+        for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+    } if thread_ids else {}
+
+    rss_items = []
+    for t in threads:
+        op = op_map.get(t.id)
+        if not op:
+            continue
+        item_url = request.build_absolute_uri(reverse('board:thread', kwargs={'uri': t.board.uri, 'thread_id': t.id}))
+        subj = (op.subject or '').strip()
+        item_title = f"/{t.board.uri}/ - {subj}" if subj else f"/{t.board.uri}/ No. {op.post_num}"
+        snippet = _strip_post_markup_for_snippet(op.content, 400) or f"Thread No. {op.post_num}"
+        if op.file_name:
+            snippet = f"[{op.file_name}] {snippet}"
+        pub_dt = format_datetime(t.last_bumped.astimezone(py_timezone.utc), usegmt=True)
+        rss_items.append(
+            "    <item>\n"
+            f"      <title>{_safe_xml_text(item_title)}</title>\n"
+            f"      <link>{_safe_xml_text(item_url)}</link>\n"
+            f"      <guid isPermaLink=\"true\">{_safe_xml_text(item_url)}</guid>\n"
+            f"      <pubDate>{_safe_xml_text(pub_dt)}</pubDate>\n"
+            f"      <description>{_safe_xml_text(snippet)}</description>\n"
+            "    </item>"
+        )
+
+    xml_body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<rss version="2.0">\n'
+        '  <channel>\n'
+        f'    <title>{_safe_xml_text(title)}</title>\n'
+        f'    <link>{_safe_xml_text(link)}</link>\n'
+        f'    <description>{_safe_xml_text(description)}</description>\n'
+        + ("\n".join(rss_items) + "\n" if rss_items else "")
+        + '  </channel>\n'
+        '</rss>\n'
+    )
+    resp = HttpResponse(xml_body, content_type='application/rss+xml; charset=utf-8')
+    if private:
+        resp['Cache-Control'] = 'private, no-store'
+    else:
+        resp['Cache-Control'] = 'public, max-age=60'
+    return resp
+
+
+def site_rss_feed(request):
+    if not ENABLE_RSS_FEEDS:
+        raise Http404("RSS feeds are disabled.")
+    hp_cfg = HomepageConfig.get_solo()
+    threads = list(
+        Thread.objects.filter(
+            is_archived=False,
+            board__is_hidden=False,
+            board__staff_only=False,
+        ).select_related('board').order_by('-last_bumped', '-id')[:30]
+    )
+    return _render_rss_response(
+        request,
+        title=f"{hp_cfg.site_title} - Recent Threads",
+        link=request.build_absolute_uri('/'),
+        description=f"Recently active threads across public boards on {hp_cfg.site_title}.",
+        threads=threads,
+        private=False,
+    )
+
+
+def board_rss_feed(request, uri):
+    if not ENABLE_RSS_FEEDS:
+        raise Http404("RSS feeds are disabled.")
+    board = get_object_or_404(Board, uri=uri)
+    denied = _check_board_access(request, board)
+    if denied is not None:
+        return denied
+    threads = list(
+        Thread.objects.filter(board=board, is_archived=False)
+        .select_related('board')
+        .order_by('-last_bumped', '-id')[:30]
+    )
+    return _render_rss_response(
+        request,
+        title=f"/{board.uri}/ - {board.title}",
+        link=request.build_absolute_uri(reverse('board:index', kwargs={'uri': board.uri})),
+        description=board.subtitle or f"Recent threads on /{board.uri}/ - {board.title}",
+        threads=threads,
+        private=board.staff_only,
+    )
 
 
 def _strip_post_markup_for_snippet(text: str, max_len: int = 140) -> str:
@@ -509,10 +830,14 @@ def root_index(request):
     if not footer_tabs:
         footer_tabs = [
             {'label': 'Home', 'url': '/', 'external': False},
-            {'label': 'Bans', 'url': reverse('board:public_bans'), 'external': False},
         ]
+        if ENABLE_OVERBOARD:
+            footer_tabs.append({'label': 'Overboard', 'url': reverse('board:overboard'), 'external': False})
+        footer_tabs.append({'label': 'Bans', 'url': reverse('board:public_bans'), 'external': False})
         if hp_config.enable_frames:
             footer_tabs.append({'label': 'Frames', 'url': reverse('board:frames'), 'external': False})
+        if ENABLE_RSS_FEEDS:
+            footer_tabs.append({'label': 'RSS', 'url': reverse('board:site_rss'), 'external': False})
         footer_tabs.append({'label': 'API', 'url': reverse('board:api_boards'), 'external': False})
 
     return render(request, 'board/homepage.html', {
@@ -788,7 +1113,8 @@ def board_search(request, uri):
                 | Q(name__icontains=query)
                 | Q(tripcode__icontains=query)
                 | Q(file_name__icontains=query)
-            ).order_by('-created_at', '-post_num')
+                | Q(attachments__file_name__icontains=query)
+            ).distinct().order_by('-created_at', '-post_num')
 
             raw_page = request.GET.get('page', '1')
             try:
@@ -879,7 +1205,7 @@ def thread_updates(request, uri, thread_id):
     posts = list(
         thread.posts
         .filter(is_op=False, post_num__gt=after_post_num)
-        .prefetch_related('backlinks__board')
+        .prefetch_related('attachments', 'backlinks__board')
         .order_by('post_num')[:MAX_THREAD_UPDATES_BATCH]
     )
 
@@ -887,6 +1213,7 @@ def thread_updates(request, uri, thread_id):
     op_num = op_post.post_num if op_post else None
     is_staff = is_staff_check(request.user)
     can_mod_board = user_can_moderate_board(request.user, thread.board)
+    own_post_nums = _parse_own_posts_cookie(request, uri)
 
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
 
@@ -902,6 +1229,8 @@ def thread_updates(request, uri, thread_id):
         item = {
             'post': p,
             'local_num': prior_count + idx if is_kareha else None,
+            'poster_id': _poster_id_for_post(p, thread.board),
+            'is_own': p.post_num in own_post_nums,
             'content': parse_post_content(
                 p.content,
                 board_uri=uri,
@@ -909,6 +1238,7 @@ def thread_updates(request, uri, thread_id):
                 local_map=local_map,
                 cross_map=cross_map,
                 valid_boards=valid_boards,
+                own_post_nums=own_post_nums,
             ),
             'backlinks': _visible_backlinks(p, thread.board_id),
         }
@@ -921,14 +1251,25 @@ def thread_updates(request, uri, thread_id):
         }, request=request)
         new_last_num = p.post_num
 
+    total_posts_now = thread.posts.count()
+    img_posts = thread.posts.exclude(image="").exclude(image__isnull=True).count()
+    img_atts = PostAttachment.objects.filter(post__thread_id=thread.id).exclude(image="").exclude(image__isnull=True).count()
+    unique_posters = thread.posts.exclude(ip_hash="").values('ip_hash').distinct().count()
+
     return _mark_private_if_staff_only(JsonResponse({
         'count': len(posts),
         'html': html_payload,
         'last_num': new_last_num,
         'is_locked': thread.is_locked,
         'is_sticky': thread.is_sticky,
+        'is_bumplocked': thread.is_bumplocked,
+        'is_cyclical': thread.is_cyclical,
         'is_archived': thread.is_archived,
         'can_reply': (not thread.is_archived) and (not thread.is_locked or is_staff),
+        'reply_count': max(0, total_posts_now - 1),
+        'image_count': img_posts + img_atts,
+        'unique_posters': unique_posters,
+        'thread_page': _compute_thread_page(thread),
     }), thread.board)
 
 
@@ -942,7 +1283,11 @@ def post_actions(request, uri, post_id):
     if denied is not None:
         return denied
 
-    post = get_object_or_404(Post.objects.select_related('thread', 'board'), id=post_id, board=board)
+    post = get_object_or_404(
+        Post.objects.select_related('thread', 'board').prefetch_related('attachments'),
+        id=post_id,
+        board=board,
+    )
     resp = render(request, 'board/post_actions.html', {
         'board': board,
         'post': post,
@@ -1146,6 +1491,7 @@ def mod_delete_post(request, uri):
                     Thread.objects.filter(id=thread.id).update(
                         post_count=Greatest(F('post_count') - 1, 0)
                     )
+                    recalculate_thread_bump(thread)
                     log_staff_action(
                         staff_user=request.user,
                         action='delete_post',
@@ -1158,6 +1504,175 @@ def mod_delete_post(request, uri):
     if thread_deleted:
         return redirect('board:index', uri=board.uri)
     return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
+
+@require_POST
+@require_staff_permission('board.change_post')
+def mod_spoiler_post(request, uri):
+    """Retroactively toggles spoiler status on a post (and its extra attachments)."""
+    board = get_object_or_404(Board, uri=uri)
+    post_id = (request.POST.get('post_id') or '').strip()
+    if not _is_ascii_digits(post_id):
+        raise Http404("Invalid post ID.")
+
+    with transaction.atomic():
+        post = get_object_or_404(Post.objects.select_for_update(), id=int(post_id), board=board)
+        has_media = bool(post.image) or PostAttachment.objects.filter(post_id=post.id).exclude(image="").exclude(image__isnull=True).exists()
+        if not has_media:
+            messages.error(request, f"Post No. {post.post_num} has no attached file to spoiler.")
+            return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
+        new_state = not post.is_spoiler
+        post.is_spoiler = new_state
+        post.save(update_fields=['is_spoiler'])
+        PostAttachment.objects.filter(post_id=post.id).update(is_spoiler=new_state)
+        state_str = "Spoilered" if new_state else "Unspoilered"
+        log_staff_action(
+            staff_user=request.user,
+            action='toggle_spoiler',
+            board=board,
+            details=f"{state_str} media on post No. {post.post_num}",
+            post_num=post.post_num,
+            ip_hash=post.ip_hash,
+        )
+        messages.success(request, f"{state_str} media on No. {post.post_num}.")
+
+    return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
+
+@require_POST
+@require_staff_permission('board.delete_post')
+def mod_purge_poster(request, uri):
+    """Purges all posts by a poster's ip_hash on the current board ([D+]) or globally ([D++])."""
+    board = get_object_or_404(Board, uri=uri)
+    scope = (request.POST.get('scope') or 'board').strip().lower()
+    if scope == 'global' and not user_can_issue_global_ban(request.user):
+        return HttpResponseForbidden("Board-scoped moderators cannot purge posts globally.")
+
+    target_hash = (request.POST.get('ip_hash') or '').strip().lower()
+    post_id = (request.POST.get('post_id') or '').strip()
+    if not target_hash and _is_ascii_digits(post_id):
+        post = get_object_or_404(Post, id=int(post_id), board=board)
+        target_hash = post.ip_hash
+
+    if not target_hash or not _HEX64_RE.match(target_hash):
+        messages.error(request, "No poster hash recorded for that post.")
+        return get_safe_redirect(request, reverse('board:index', kwargs={'uri': uri}))
+
+    target_board = None if scope == 'global' else board
+    del_threads, del_replies = purge_posts_by_ip_hash(target_hash, request.user, board=target_board)
+    scope_label = "all boards" if target_board is None else f"/{board.uri}/"
+    messages.success(request, f"Purged {del_threads} thread(s) and {del_replies} reply/replies on {scope_label}.")
+    return redirect('board:index', uri=board.uri)
+
+
+def mod_poster_dossier(request, ip_hash):
+    """
+    Staff-only privacy-preserving poster dossier keyed by ip_hash.
+    Displays recent posts, ban history, and persistent staff notes (PosterNote)
+    without ever storing or displaying plaintext IP addresses.
+    """
+    if not request.user.is_authenticated:
+        return redirect(f"{reverse('admin:login')}?{urlencode({'next': request.get_full_path()})}")
+    if not _user_can_view_dossier(request.user):
+        return HttpResponseForbidden("Moderation permission required.")
+
+    clean_hash = (ip_hash or '').strip().lower()
+    if not _HEX64_RE.match(clean_hash):
+        raise Http404("Invalid poster hash.")
+
+    scoped_ids = get_scoped_board_ids(request.user)
+    can_global = user_can_issue_global_ban(request.user)
+    can_add_note = request.user.has_perm('board.add_posternote')
+    can_delete_note = request.user.has_perm('board.delete_posternote')
+
+    if request.method == 'POST':
+        if not can_add_note:
+            return HttpResponseForbidden("You do not have permission to add staff notes.")
+        note_text = (request.POST.get('note') or '').strip()[:1000]
+        board_uri = (request.POST.get('board_uri') or '').strip()
+        note_board = Board.objects.filter(uri=board_uri).first() if board_uri else None
+        if scoped_ids is not None:
+            if note_board is None or note_board.id not in scoped_ids:
+                return HttpResponseForbidden("Select one of your assigned boards for this note.")
+        if note_text:
+            PosterNote.objects.create(
+                ip_hash=clean_hash,
+                board=note_board,
+                staff_user=request.user,
+                note=note_text,
+            )
+            log_staff_action(
+                staff_user=request.user,
+                action='poster_note',
+                board=note_board,
+                details=f"Added note on poster {clean_hash[:12]}...",
+                ip_hash=clean_hash,
+            )
+            messages.success(request, "Added staff note.")
+        else:
+            messages.error(request, "Note text cannot be empty.")
+        return redirect('board:mod_poster_dossier', ip_hash=clean_hash)
+
+    posts_qs = Post.objects.filter(ip_hash=clean_hash).select_related('board', 'thread').order_by('-created_at')
+    bans_qs = Ban.objects.filter(ip_hash=clean_hash).select_related('board', 'staff_user').order_by('-created_at')
+    notes_qs = PosterNote.objects.filter(ip_hash=clean_hash).select_related('board', 'staff_user').order_by('-created_at')
+    avail_boards_qs = Board.objects.all().order_by('uri')
+
+    if scoped_ids is not None:
+        posts_qs = posts_qs.filter(board_id__in=scoped_ids)
+        bans_qs = bans_qs.filter(Q(board_id__in=scoped_ids) | Q(board__isnull=True))
+        notes_qs = notes_qs.filter(Q(board_id__in=scoped_ids) | Q(board__isnull=True))
+        avail_boards_qs = avail_boards_qs.filter(id__in=scoped_ids)
+
+    recent_posts = list(posts_qs[:50])
+    bans = list(bans_qs[:50])
+    notes = list(notes_qs[:50])
+    avail_boards = list(avail_boards_qs)
+
+    resp = render(request, 'board/mod_poster_dossier.html', {
+        'board': None,
+        'target_ip_hash': clean_hash,
+        'recent_posts': recent_posts,
+        'total_post_count': posts_qs.count(),
+        'bans': bans,
+        'notes': notes,
+        'avail_boards': avail_boards,
+        'can_global_ban': can_global,
+        'can_add_note': can_add_note,
+        'can_delete_note': can_delete_note,
+        'is_scoped_mod': scoped_ids is not None,
+    })
+    resp['Cache-Control'] = 'private, no-store'
+    return resp
+
+
+@require_POST
+def mod_delete_poster_note(request, ip_hash, note_id):
+    if not request.user.is_authenticated:
+        return redirect(f"{reverse('admin:login')}?{urlencode({'next': request.get_full_path()})}")
+    if not request.user.is_staff or not request.user.has_perm('board.delete_posternote'):
+        return HttpResponseForbidden("You do not have permission to delete staff notes.")
+    clean_hash = (ip_hash or '').strip().lower()
+    if not _HEX64_RE.match(clean_hash):
+        raise Http404("Invalid poster hash.")
+
+    note = get_object_or_404(PosterNote, id=note_id, ip_hash=clean_hash)
+    scoped_ids = get_scoped_board_ids(request.user)
+    if scoped_ids is not None and (note.board_id is None or note.board_id not in scoped_ids):
+        return HttpResponseForbidden("You do not have permission to delete this note.")
+
+    note_board = note.board
+    note.delete()
+    log_staff_action(
+        staff_user=request.user,
+        action='poster_note',
+        board=note_board,
+        details=f"Deleted staff note #{note_id} on poster {clean_hash[:12]}...",
+        ip_hash=clean_hash,
+    )
+    messages.success(request, "Deleted staff note.")
+    return redirect('board:mod_poster_dossier', ip_hash=clean_hash)
 
 
 @require_POST
@@ -1182,6 +1697,26 @@ def mod_toggle_thread(request, uri, thread_id, action):
         log_staff_action(
             staff_user=request.user,
             action='toggle_lock',
+            board=thread.board,
+            details=f"{state_str} thread {thread.id}"
+        )
+    elif action == 'bumplock':
+        thread.is_bumplocked = not thread.is_bumplocked
+        thread.save(update_fields=['is_bumplocked'])
+        state_str = "Bumplocked" if thread.is_bumplocked else "Un-bumplocked"
+        log_staff_action(
+            staff_user=request.user,
+            action='toggle_bumplock',
+            board=thread.board,
+            details=f"{state_str} thread {thread.id}"
+        )
+    elif action == 'cycle':
+        thread.is_cyclical = not thread.is_cyclical
+        thread.save(update_fields=['is_cyclical'])
+        state_str = "Enabled cyclical mode on" if thread.is_cyclical else "Disabled cyclical mode on"
+        log_staff_action(
+            staff_user=request.user,
+            action='toggle_cycle',
             board=thread.board,
             details=f"{state_str} thread {thread.id}"
         )
@@ -1278,11 +1813,20 @@ def mod_ban_user(request, uri):
             ip_hash=post.ip_hash
         )
 
-        if post.file_hash and request.POST.get('ban_file_hash') == 'on' and request.user.has_perm('board.add_bannedfile'):
-            BannedFile.objects.get_or_create(
-                file_hash=post.file_hash,
-                defaults={'reason': reason[:255] or 'Prohibited media', 'staff_user': request.user}
+        if request.POST.get('ban_file_hash') == 'on' and request.user.has_perm('board.add_bannedfile'):
+            hashes_to_ban = []
+            if post.file_hash:
+                hashes_to_ban.append(post.file_hash)
+            hashes_to_ban.extend(
+                PostAttachment.objects.filter(post_id=post.id)
+                .exclude(file_hash="")
+                .values_list('file_hash', flat=True)
             )
+            for fh in dict.fromkeys(hashes_to_ban):
+                BannedFile.objects.get_or_create(
+                    file_hash=fh,
+                    defaults={'reason': reason[:255] or 'Prohibited media', 'staff_user': request.user}
+                )
 
         if request.POST.get('attach_ban_notice') == 'on' and request.user.has_perm('board.change_post'):
             notice_preset = request.POST.get('ban_notice_text', '(USER WAS BANNED FOR THIS POST)').strip()[:255]
@@ -1312,6 +1856,7 @@ def mod_ban_user(request, uri):
                 Thread.objects.filter(id=thread.id).update(
                     post_count=Greatest(F('post_count') - 1, 0)
                 )
+                recalculate_thread_bump(thread)
                 log_staff_action(
                     staff_user=request.user,
                     action='delete_post',
@@ -1444,13 +1989,16 @@ def board_index(request, uri, page=1):
                     subject=form.cleaned_data.get('subject'),
                     content=form.cleaned_data.get('content'),
                     password=password,
-                    file=request.FILES.get('file'),
+                    file=form.cleaned_data.get('file'),
+                    extra_files=form.extra_files,
                     ip=get_client_ip(request),
                     is_spoiler=form.cleaned_data.get('spoiler', False),
                     capcode=form.cleaned_data.get('capcode', 'none'),
                     is_staff=is_staff,
                 )
-                return redirect('board:thread', uri=uri, thread_id=post.thread.id)
+                resp = redirect('board:thread', uri=uri, thread_id=post.thread.id)
+                _append_own_post_cookie(request, resp, board.uri, post.post_num)
+                return resp
             except BannedException as e:
                 return render(request, 'board/banned.html', {
                     'board': board,
@@ -1470,7 +2018,7 @@ def board_index(request, uri, page=1):
                 ValidationError,
             ) as e:
                 msg = e.messages[0] if hasattr(e, 'messages') else str(e)
-                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
+                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException))
                 form.add_error('file' if is_file_err else None, msg)
     else:
         form = PostForm(is_thread=True, user=request.user, board=board)
@@ -1512,7 +2060,7 @@ def board_index(request, uri, page=1):
     if thread_ids:
         ops_dict = {
             p.thread_id: p
-            for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True).prefetch_related('backlinks__board')
+            for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True).prefetch_related('attachments', 'backlinks__board')
         }
 
         for thread in threads_on_page:
@@ -1522,7 +2070,7 @@ def board_index(request, uri, page=1):
 
             replies = list(
                 thread.posts.filter(is_op=False)
-                .prefetch_related('backlinks__board')
+                .prefetch_related('attachments', 'backlinks__board')
                 .order_by('-post_num')[:5]
             )
             replies.reverse()
@@ -1541,6 +2089,7 @@ def board_index(request, uri, page=1):
             page_posts_to_parse.extend(replies)
 
     local_map, cross_map, valid_boards = build_quote_resolver_map(page_posts_to_parse, uri)
+    own_post_nums = _parse_own_posts_cookie(request, uri)
 
     thread_previews = []
     for td in threads_data:
@@ -1551,6 +2100,8 @@ def board_index(request, uri, page=1):
         thread_previews.append({
             'thread': td['thread'],
             'op': op,
+            'op_poster_id': _poster_id_for_post(op, board),
+            'op_is_own': op.post_num in own_post_nums,
             'op_backlinks': _visible_backlinks(op, board.id),
             'op_content': parse_post_content(
                 op.content,
@@ -1558,7 +2109,8 @@ def board_index(request, uri, page=1):
                 op_post_num=op_num,
                 local_map=local_map,
                 cross_map=cross_map,
-                valid_boards=valid_boards
+                valid_boards=valid_boards,
+                own_post_nums=own_post_nums,
             ),
             'reply_count': td['reply_count'],
             'omitted_count': td['omitted_count'],
@@ -1566,13 +2118,16 @@ def board_index(request, uri, page=1):
                 {
                     'post': r,
                     'local_num': start_local + idx,
+                    'poster_id': _poster_id_for_post(r, board),
+                    'is_own': r.post_num in own_post_nums,
                     'content': parse_post_content(
                         r.content,
                         board_uri=uri,
                         op_post_num=op_num,
                         local_map=local_map,
                         cross_map=cross_map,
-                        valid_boards=valid_boards
+                        valid_boards=valid_boards,
+                        own_post_nums=own_post_nums,
                     ),
                     'backlinks': _visible_backlinks(r, board.id)
                 }
@@ -1671,7 +2226,8 @@ def thread_detail(request, uri, thread_id):
                     subject=form.cleaned_data.get('subject'),
                     content=form.cleaned_data.get('content'),
                     password=password,
-                    file=request.FILES.get('file'),
+                    file=form.cleaned_data.get('file'),
+                    extra_files=form.extra_files,
                     ip=get_client_ip(request),
                     is_spoiler=form.cleaned_data.get('spoiler', False),
                     capcode=form.cleaned_data.get('capcode', 'none'),
@@ -1686,9 +2242,13 @@ def thread_detail(request, uri, thread_id):
                         'redirect_url': f"{request.path}#p{post.post_num}",
                     }
                     payload.update(_ajax_captcha_payload(board=board, is_thread=False))
-                    return JsonResponse(payload, status=201)
+                    resp = JsonResponse(payload, status=201)
+                    _append_own_post_cookie(request, resp, board.uri, post.post_num)
+                    return resp
 
-                return redirect(f"{request.path}#p{post.post_num}")
+                resp = redirect(f"{request.path}#p{post.post_num}")
+                _append_own_post_cookie(request, resp, board.uri, post.post_num)
+                return resp
             except BannedException as e:
                 if is_ajax:
                     return JsonResponse({'ok': False, 'error': f"You are banned: {e.ban.reason}"}, status=403)
@@ -1716,7 +2276,7 @@ def thread_detail(request, uri, thread_id):
                     payload = {'ok': False, 'error': msg}
                     payload.update(_ajax_captcha_payload(board=board, is_thread=False))
                     return JsonResponse(payload, status=400)
-                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException, ValidationError))
+                is_file_err = isinstance(e, (DuplicateFileException, BannedFileException))
                 form.add_error('file' if is_file_err else None, msg)
         elif is_ajax:
             first_error = "Please check your reply fields."
@@ -1735,10 +2295,25 @@ def thread_detail(request, uri, thread_id):
 
         form = PostForm(initial=initial_data, is_thread=False, user=request.user, board=board)
 
-    all_posts = list(thread.posts.prefetch_related('backlinks__board').order_by('post_num'))
+    all_posts = list(thread.posts.prefetch_related('attachments', 'backlinks__board').order_by('post_num'))
     total_posts = len(all_posts)
     op_post = all_posts[0] if all_posts else None
     op_num = op_post.post_num if op_post else None
+    highlight_id = (request.GET.get('highlight_id') or '').strip()[:16]
+    own_post_nums = _parse_own_posts_cookie(request, uri)
+
+    # Thread statistics (computed server-side for zero-JS rendering, updated live via JS)
+    image_count = sum(
+        (1 if p.image else 0) + sum(1 for a in p.attachments.all() if a.image)
+        for p in all_posts
+    )
+    unique_posters = len({p.ip_hash for p in all_posts if p.ip_hash})
+    thread_stats = {
+        'reply_count': max(0, total_posts - 1),
+        'image_count': image_count,
+        'unique_posters': unique_posters,
+        'thread_page': _compute_thread_page(thread),
+    }
 
     view_mode = request.GET.get('view', 'all').strip().lower()
     sliced_omitted_count = 0
@@ -1797,22 +2372,26 @@ def thread_detail(request, uri, thread_id):
     posts = [p for _, p in numbered_posts]
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
 
-    rendered_posts = [
-        {
+    rendered_posts = []
+    for local_num, p in numbered_posts:
+        pid_info = _poster_id_for_post(p, board)
+        rendered_posts.append({
             'post': p,
             'local_num': local_num,
+            'poster_id': pid_info,
+            'is_highlighted_poster': bool(highlight_id and pid_info and pid_info['id'] == highlight_id),
+            'is_own': p.post_num in own_post_nums,
             'content': parse_post_content(
                 p.content,
                 board_uri=uri,
                 op_post_num=op_num,
                 local_map=local_map,
                 cross_map=cross_map,
-                valid_boards=valid_boards
+                valid_boards=valid_boards,
+                own_post_nums=own_post_nums,
             ),
             'backlinks': _visible_backlinks(p, board.id),
-        }
-        for local_num, p in numbered_posts
-    ]
+        })
 
     captcha_token = ""
     if board.is_captcha_required(is_thread=False):
@@ -1824,6 +2403,8 @@ def thread_detail(request, uri, thread_id):
         'thread': thread,
         'posts': rendered_posts,
         'total_posts': total_posts,
+        'thread_stats': thread_stats,
+        'highlight_id': highlight_id,
         'view_mode': view_mode,
         'sliced_omitted_count': sliced_omitted_count,
         'sliced_tail_omitted': sliced_tail_omitted,

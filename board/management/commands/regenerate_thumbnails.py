@@ -1,13 +1,46 @@
 import os
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 
-from board.models import Board, Post
+from board.models import Board, Post, PostAttachment
 from board.tasks import process_post_media_task
 
 
+def _inspect_media_record(record, regen_all: bool) -> tuple[bool, bool, bool]:
+    """
+    Inspects a Post or PostAttachment record and returns:
+    (needs_regen, is_eligible_media, missing_source_file).
+    """
+    if record.is_file_deleted or not record.image or record.is_non_image:
+        return False, False, False
+
+    try:
+        src_path = record.image.path
+    except ValueError:
+        return False, False, False
+
+    if not os.path.isfile(src_path):
+        return False, True, True
+
+    if regen_all:
+        return True, True, False
+
+    thumb_ok = False
+    if record.thumbnail:
+        try:
+            thumb_ok = os.path.isfile(record.thumbnail.path)
+        except ValueError:
+            thumb_ok = False
+
+    if not thumb_ok or not record.image_width or not record.image_height:
+        return True, True, False
+
+    return False, True, False
+
+
 class Command(BaseCommand):
-    help = "Regenerates missing (or all) image/video thumbnails and dimensions for uploaded posts."
+    help = "Regenerates missing (or all) image/video thumbnails and dimensions for uploaded posts and attachments."
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -32,11 +65,17 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
+        has_primary_media = Q(is_file_deleted=False) & ~Q(image="") & Q(image__isnull=False)
+        has_att_media = (
+            Q(attachments__is_file_deleted=False)
+            & ~Q(attachments__image="")
+            & Q(attachments__image__isnull=False)
+        )
         qs = (
-            Post.objects.filter(is_file_deleted=False)
-            .exclude(image="")
-            .exclude(image__isnull=True)
+            Post.objects.filter(has_primary_media | has_att_media)
+            .distinct()
             .select_related("board")
+            .prefetch_related("attachments")
             .order_by("id")
         )
 
@@ -55,40 +94,30 @@ class Command(BaseCommand):
         skipped = 0
         missing_source = 0
 
-        for post in qs.iterator(chunk_size=200):
-            if post.is_non_image:
-                skipped += 1
-                continue
+        for post in qs:
+            records = [post] + list(post.attachments.all())
+            post_needs = False
+            post_had_eligible = False
+            post_missing = False
 
-            try:
-                src_path = post.image.path
-            except ValueError:
-                skipped += 1
-                continue
-
-            if not os.path.isfile(src_path):
-                missing_source += 1
-                self.stderr.write(
-                    self.style.WARNING(
-                        f"Missing source media for /{post.board.uri}/ No. {post.post_num} (id={post.id}): {post.image.name}"
+            for rec in records:
+                needs, eligible, missing = _inspect_media_record(rec, regen_all)
+                if eligible:
+                    post_had_eligible = True
+                if missing:
+                    post_missing = True
+                    missing_source += 1
+                    self.stderr.write(
+                        self.style.WARNING(
+                            f"Missing source media for /{post.board.uri}/ No. {post.post_num} (post_id={post.id}): {rec.image.name}"
+                        )
                     )
-                )
-                continue
+                if needs:
+                    post_needs = True
 
-            needs_regen = regen_all
-            if not needs_regen:
-                thumb_ok = False
-                if post.thumbnail:
-                    try:
-                        thumb_ok = os.path.isfile(post.thumbnail.path)
-                    except ValueError:
-                        thumb_ok = False
-                if not thumb_ok or not post.image_width or not post.image_height:
-                    needs_regen = True
-
-            if needs_regen:
+            if post_needs:
                 candidates.append(post)
-            else:
+            elif post_had_eligible or not post_missing:
                 skipped += 1
 
         if dry_run:
@@ -108,7 +137,9 @@ class Command(BaseCommand):
             else:
                 process_post_media_task.call_local(post.id)
                 post.refresh_from_db()
-                if post.thumbnail and not post.is_file_deleted:
+                all_recs = [post] + list(PostAttachment.objects.filter(post_id=post.id))
+                eligible_recs = [r for r in all_recs if r.image and not r.is_non_image]
+                if eligible_recs and all(bool(r.thumbnail) and not r.is_file_deleted for r in eligible_recs):
                     processed += 1
                 else:
                     failed += 1

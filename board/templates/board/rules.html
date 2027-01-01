@@ -75,6 +75,7 @@
                             {% else %}
                                 Optional name / tripcode (default name: <code>{{ board.effective_default_anonymous_name }}</code>)
                             {% endif %}
+                            | Poster IDs: <strong>{% if board.enable_poster_ids %}Enabled{% else %}Disabled{% endif %}</strong>
                         </td>
                     </tr>
                     <tr>
@@ -83,6 +84,8 @@
                             {% if board.effective_allow_files %}
                                 Enabled &mdash; {{ board.effective_file_summary }}<br>
                                 Max file size: <strong>{{ board.effective_max_file_size_display }}</strong> |
+                                Max files per post: <strong>{{ board.effective_max_files }}</strong> |
+                                Duplicate files: <strong>{{ board.get_reject_duplicate_files_display }}</strong> |
                                 File required for new threads: <strong>{% if board.require_file_on_op %}Yes{% else %}No (text-only OPs allowed){% endif %}</strong> |
                                 Spoiler images: <strong>{% if board.allow_spoilers %}Allowed{% else %}Disabled{% endif %}</strong> |
                                 Image metadata stripping: <strong>{% if board.effective_strip_metadata %}Enabled (lossless){% else %}Disabled (EXIF/metadata preserved){% endif %}</strong> |
@@ -107,6 +110,7 @@
                             Bump limit: <strong>{% if board.bump_limit %}{{ board.bump_limit }} posts{% else %}Unlimited{% endif %}</strong> |
                             Max posts per thread: <strong>{{ board.effective_max_thread_posts }}</strong> |
                             Pages: <strong>{% if board.max_pages %}{{ board.max_pages }} ({{ board.effective_threads_per_page }} threads/page){% else %}Unlimited (immortal threads){% endif %}</strong>
+                            {% if board.effective_max_threads_per_hour %}| Hourly thread limit: <strong>{{ board.effective_max_threads_per_hour }}/hour</strong>{% endif %}
                         </td>
                     </tr>
                     <tr>

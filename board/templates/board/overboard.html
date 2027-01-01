@@ -1,0 +1,149 @@
+{% extends 'board/base.html' %}
+{% load static board_tags %}
+
+{% block title %}Overboard - {{ site_title }}{% endblock %}
+
+{% block content %}
+<div class="board-header">
+    <div class="board-title">Overboard &mdash; Recent Activity</div>
+    <div style="font-size: 9pt; margin-top: 4px;">
+        Freshly bumped threads across all public boards.
+        {% if enable_rss_feeds %}[<a href="{% url 'board:site_rss' %}">RSS</a>]{% endif %}
+    </div>
+</div>
+
+<form method="get" action="{% url 'board:overboard' %}" class="catalog-toolbar" style="margin: 10px auto;">
+    <label>Board:
+        <select name="board">
+            <option value="">All public boards</option>
+            {% for b in public_boards %}
+                <option value="{{ b.uri }}"{% if filter_board == b.uri %} selected{% endif %}>/{{ b.uri }}/ - {{ b.title }}</option>
+            {% endfor %}
+        </select>
+    </label>
+    <label style="margin-left: 8px;">
+        <input type="checkbox" name="ws" value="1"{% if ws_only %} checked{% endif %}> Worksafe only
+    </label>
+    <input type="submit" value="Filter" style="margin-left: 6px;">
+    {% if filter_board or ws_only %}
+        [<a href="{% url 'board:overboard' %}" style="font-size: 8.5pt;">Reset</a>]
+    {% endif %}
+    {% include 'board/style_selector_partial.html' with wrapper_style="margin-left: 12px;" %}
+</form>
+
+<hr>
+
+{% for item in overboard_items %}
+    <div class="thread" id="ob-t{{ item.thread.id }}">
+        <div style="font-weight: bold; font-size: 10pt; margin-bottom: 4px;">
+            <a href="{% url 'board:index' item.board.uri %}">/{{ item.board.uri }}/ - {{ item.board.title }}</a>
+            {% if item.board.effective_is_nsfw %}<span style="color: #af0a0f; font-size: 8.5pt;">(NSFW)</span>{% endif %}
+        </div>
+
+        <div class="op" id="ob-p{{ item.board.uri }}-{{ item.op.post_num }}">
+            {% include 'board/post_media_partial.html' with post=item.op board=item.board is_op=True %}
+
+            <div class="op-meta">
+                {% if item.op.subject %}<span class="post-subject">{{ item.op.subject }}</span>{% endif %}
+                {% if item.op.safe_email_href %}<a href="{{ item.op.safe_email_href }}" class="post-email">{% endif %}
+                {% if item.op.capcode == 'admin' %}
+                    <span class="post-name capcode-admin">{{ item.op.name }} ## Admin</span>
+                {% elif item.op.capcode == 'mod' %}
+                    <span class="post-name capcode-mod">{{ item.op.name }} ## Mod</span>
+                {% else %}
+                    <span class="post-name">{{ item.op.name }}</span>
+                {% endif %}
+                {% if item.op.tripcode %}<span class="post-tripcode">{{ item.op.tripcode }}</span>{% endif %}
+                {% if item.op.safe_email_href %}</a>{% endif %}
+                {% if item.op_is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+                {% if item.op_poster_id %}
+                    <a href="{% url 'board:thread' item.board.uri item.thread.id %}?highlight_id={{ item.op_poster_id.id }}"
+                       class="poster-id-badge"
+                       data-poster-id="{{ item.op_poster_id.id }}"
+                       style="background: {{ item.op_poster_id.bg }}; color: {{ item.op_poster_id.fg }};">ID: {{ item.op_poster_id.id }}</a>
+                {% endif %}
+                {% if item.op.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
+                {{ item.op.created_at|post_date }}
+                <a href="{% url 'board:thread' item.board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num">No. {{ item.op.post_num }}</a>
+                [<a href="{% url 'board:thread' item.board.uri item.thread.id %}">Reply</a>]
+                {% if item.thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
+                {% if item.thread.is_locked %} <strong>[Locked]</strong>{% endif %}
+                {% if item.thread.is_bumplocked %} <strong>[Bumplocked]</strong>{% endif %}
+                {% if item.thread.is_cyclical %} <strong>[Cyclical]</strong>{% endif %}
+            </div>
+
+            <div class="post-content">
+                {{ item.op_content|safe }}
+                {% if item.op.mod_notice %}
+                    <span class="mod-notice">{{ item.op.mod_notice }}</span>
+                {% endif %}
+            </div>
+        </div>
+
+        {% if item.omitted_count > 0 %}
+            <div class="omitted-notice">
+                {{ item.omitted_count }} post{{ item.omitted_count|pluralize }} omitted.
+                <a href="{% url 'board:thread' item.board.uri item.thread.id %}">Click here to view</a>
+            </div>
+        {% endif %}
+
+        {% for reply_item in item.replies %}
+            <div class="reply-container">
+                <div class="reply">
+                    <div class="reply-meta">
+                        {% if reply_item.post.subject %}<span class="post-subject">{{ reply_item.post.subject }}</span>{% endif %}
+                        {% if reply_item.post.safe_email_href %}<a href="{{ reply_item.post.safe_email_href }}" class="post-email">{% endif %}
+                        {% if reply_item.post.capcode == 'admin' %}
+                            <span class="post-name capcode-admin">{{ reply_item.post.name }} ## Admin</span>
+                        {% elif reply_item.post.capcode == 'mod' %}
+                            <span class="post-name capcode-mod">{{ reply_item.post.name }} ## Mod</span>
+                        {% else %}
+                            <span class="post-name">{{ reply_item.post.name }}</span>
+                        {% endif %}
+                        {% if reply_item.post.tripcode %}<span class="post-tripcode">{{ reply_item.post.tripcode }}</span>{% endif %}
+                        {% if reply_item.post.safe_email_href %}</a>{% endif %}
+                        {% if reply_item.is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+                        {% if reply_item.poster_id %}
+                            <a href="{% url 'board:thread' item.board.uri item.thread.id %}?highlight_id={{ reply_item.poster_id.id }}"
+                               class="poster-id-badge"
+                               data-poster-id="{{ reply_item.poster_id.id }}"
+                               style="background: {{ reply_item.poster_id.bg }}; color: {{ reply_item.poster_id.fg }};">ID: {{ reply_item.poster_id.id }}</a>
+                        {% endif %}
+                        {% if reply_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
+                        {{ reply_item.post.created_at|post_date }}
+                        <a href="{% url 'board:thread' item.board.uri item.thread.id %}#p{{ reply_item.post.post_num }}" class="post-num">No. {{ reply_item.post.post_num }}</a>
+                    </div>
+                    {% include 'board/post_media_partial.html' with post=reply_item.post board=item.board is_op=False %}
+                    <div class="post-content">
+                        {{ reply_item.content|safe }}
+                        {% if reply_item.post.mod_notice %}<span class="mod-notice">{{ reply_item.post.mod_notice }}</span>{% endif %}
+                    </div>
+                </div>
+            </div>
+        {% endfor %}
+    </div>
+    <hr>
+{% empty %}
+    <p style="text-align: center; padding: 16px;">No active public threads found.</p>
+{% endfor %}
+
+{% if page_obj.paginator.num_pages > 1 %}
+<div class="pagelist" style="margin: 10px 0;">
+    {% if page_obj.has_previous %}
+        [<a href="{% if page_obj.previous_page_number == 1 %}{% url 'board:overboard' %}{% else %}{% url 'board:overboard_paginated' page_obj.previous_page_number %}{% endif %}{% if filter_board or ws_only %}?board={{ filter_board|urlencode }}{% if ws_only %}&amp;ws=1{% endif %}{% endif %}">Previous</a>]
+    {% endif %}
+    {% for p in page_obj.paginator.page_range %}
+        {% if p == page_obj.number %}
+            <strong>[{{ p }}]</strong>
+        {% elif p == 1 %}
+            [<a href="{% url 'board:overboard' %}{% if filter_board or ws_only %}?board={{ filter_board|urlencode }}{% if ws_only %}&amp;ws=1{% endif %}{% endif %}">{{ p }}</a>]
+        {% else %}
+            [<a href="{% url 'board:overboard_paginated' p %}{% if filter_board or ws_only %}?board={{ filter_board|urlencode }}{% if ws_only %}&amp;ws=1{% endif %}{% endif %}">{{ p }}</a>]
+        {% endif %}
+    {% endfor %}
+    {% if page_obj.has_next %}
+        [<a href="{% url 'board:overboard_paginated' page_obj.next_page_number %}{% if filter_board or ws_only %}?board={{ filter_board|urlencode }}{% if ws_only %}&amp;ws=1{% endif %}{% endif %}">Next</a>]
+    {% endif %}
+</div>
+{% endif %}
+{% endblock %}

@@ -13,7 +13,7 @@ _APP_CSP = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data:; "
+    "img-src 'self' data: blob:; "
     "media-src 'self'; "
     "font-src 'self'; "
     "object-src 'none'; "

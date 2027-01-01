@@ -2972,3 +2972,722 @@ class PyuchanSecurityAndBugTests(TestCase):
         self.assertEqual(r_ban_del.status_code, 302)
         self.assertEqual(r_ban_del["Location"], reverse("board:index", args=[k_board.uri]))
         self.assertFalse(Thread.objects.filter(id=op.thread_id).exists())
+
+    # --- 24. Anti-Spam Polish (Zalgo, Caps, Hourly Limit, Duplicate Files, Anti-Bump-Flood) ---
+
+    def test_antispam_zalgo_limits_hourly_cap_duplicate_files_and_bump_rollback(self):
+        """Anti-spam rules strip Zalgo, enforce line/link/cite/hourly/duplicate caps, and roll back bumps on delete."""
+        from board.services import strip_excess_combining_chars, delete_post_or_file
+
+        # 1. Zalgo combining-char limiting preserves normal accents while stripping flood marks
+        zalgo_text = "H" + ("\u0301" * 20) + "ello café"
+        cleaned = strip_excess_combining_chars(zalgo_text, max_combining=3)
+        self.assertEqual(cleaned, "H" + ("\u0301" * 3) + "ello café")
+
+        b_spam = Board.objects.create(
+            uri="anti",
+            title="AntiSpam Test",
+            require_file_on_op=False,
+            max_threads_per_hour=2,
+            reject_duplicate_files="thread",
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+
+        # 2. Content caps: max lines, max links, max cites
+        with patch("board.services.check_ip_reputation"):
+            with self.assertRaises(ValidationError):
+                create_post(board_id=b_spam.id, content="\n".join(["x"] * 105), ip="198.51.100.10")
+            with self.assertRaises(ValidationError):
+                create_post(
+                    board_id=b_spam.id,
+                    content=" ".join([f"https://example.com/{i}" for i in range(25)]),
+                    ip="198.51.100.11",
+                )
+            with self.assertRaises(ValidationError):
+                create_post(
+                    board_id=b_spam.id,
+                    content=" ".join([f">>{i}" for i in range(1, 50)]),
+                    ip="198.51.100.12",
+                )
+
+            # 3. Hourly thread creation limit (max_threads_per_hour=2)
+            t1_op = create_post(board_id=b_spam.id, content="Thread 1", ip="198.51.100.13")
+            t2_op = create_post(board_id=b_spam.id, content="Thread 2", ip="198.51.100.14")
+            with self.assertRaises(ValidationError):
+                create_post(board_id=b_spam.id, content="Thread 3 blocked", ip="198.51.100.15")
+            # Staff bypasses hourly cap; normal replies are unaffected
+            staff_op = create_post(board_id=b_spam.id, content="Staff thread ok", ip="198.51.100.16", is_staff=True)
+            self.assertTrue(staff_op.is_op)
+
+            # 4. Duplicate file rejection (per-thread vs per-board)
+            img_a = _make_png_bytes(16, 16)
+            r_img1 = create_post(
+                board_id=b_spam.id,
+                thread_id=t1_op.thread_id,
+                content="First image post",
+                file=SimpleUploadedFile("a.png", img_a, content_type="image/png"),
+                ip="198.51.100.17",
+            )
+            self.assertTrue(bool(r_img1.file_hash))
+            with self.assertRaises(ValidationError):
+                create_post(
+                    board_id=b_spam.id,
+                    thread_id=t1_op.thread_id,
+                    content="Dup in same thread",
+                    file=SimpleUploadedFile("a_dup.png", img_a, content_type="image/png"),
+                    ip="198.51.100.18",
+                )
+            # In 'thread' mode, another thread still accepts the image
+            r_other_thread = create_post(
+                board_id=b_spam.id,
+                thread_id=t2_op.thread_id,
+                content="Same image in another thread ok",
+                file=SimpleUploadedFile("a_t2.png", img_a, content_type="image/png"),
+                ip="198.51.100.19",
+            )
+            self.assertEqual(r_other_thread.file_hash, r_img1.file_hash)
+
+            # In 'board' mode, duplicate anywhere on board is rejected
+            b_spam.reject_duplicate_files = "board"
+            b_spam.save(update_fields=["reject_duplicate_files"])
+            with self.assertRaises(ValidationError):
+                create_post(
+                    board_id=b_spam.id,
+                    thread_id=staff_op.thread_id,
+                    content="Dup across board",
+                    file=SimpleUploadedFile("a_t3.png", img_a, content_type="image/png"),
+                    ip="198.51.100.20",
+                )
+
+            # 5. Anti-bump-flood rollback on reply deletion
+            t1 = Thread.objects.get(id=t1_op.thread_id)
+            old_ts = timezone.now() - timedelta(hours=2)
+            Thread.objects.filter(id=t1.id).update(created_at=old_ts, last_bumped=old_ts)
+            Post.objects.filter(thread_id=t1.id).update(created_at=old_ts)
+            t1.refresh_from_db()
+
+            bump_reply = create_post(
+                board_id=b_spam.id,
+                thread_id=t1.id,
+                content="Bumping reply",
+                password="delme",
+                ip="198.51.100.21",
+            )
+            t1.refresh_from_db()
+            self.assertGreater(t1.last_bumped, old_ts)
+
+            ok, _, _ = delete_post_or_file(bump_reply.id, "delme", board=b_spam)
+            self.assertTrue(ok)
+            t1.refresh_from_db()
+            self.assertLessEqual(t1.last_bumped, old_ts + timedelta(seconds=1))
+
+    # --- 25. Moderation Pack (Bumplock, Cyclical, [S] Spoiler, [D+]/[D++] Purge, Poster Dossier & Notes) ---
+
+    def test_moderation_pack_bumplock_cycle_spoiler_purge_and_dossier(self):
+        """Staff controls support bumplock, cyclical threads, retroactive spoiler, IP-hash purge, and poster dossier."""
+        from board.models import PosterNote
+
+        b_mod = Board.objects.create(
+            uri="mpack",
+            title="Mod Pack Board",
+            require_file_on_op=False,
+            bump_limit=3,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+        b_other = Board.objects.create(
+            uri="moth",
+            title="Other Board",
+            require_file_on_op=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+
+        with patch("board.services.check_ip_reputation"):
+            op = create_post(
+                board_id=b_mod.id,
+                subject="Mod Thread",
+                content="OP",
+                file=SimpleUploadedFile("op.png", _make_png_bytes(18, 18), content_type="image/png"),
+                ip="198.51.100.30",
+            )
+            other_op = create_post(board_id=b_other.id, content="Same poster on other board", ip="198.51.100.31")
+            spam_r1 = create_post(board_id=b_mod.id, thread_id=op.thread_id, content="Spammer reply 1", ip="198.51.100.31")
+            spam_r2 = create_post(board_id=b_mod.id, thread_id=op.thread_id, content="Spammer reply 2", ip="198.51.100.31")
+
+        self.client.force_login(self.superuser)
+
+        # 1. Bumplock prevents replies from advancing last_bumped
+        r_bl = self.client.post(reverse("board:mod_toggle_thread", args=[b_mod.uri, op.thread_id, "bumplock"]))
+        self.assertEqual(r_bl.status_code, 302)
+        t = Thread.objects.get(id=op.thread_id)
+        self.assertTrue(t.is_bumplocked)
+        frozen_ts = timezone.now() - timedelta(hours=1)
+        Thread.objects.filter(id=t.id).update(last_bumped=frozen_ts)
+        with patch("board.services.check_ip_reputation"):
+            create_post(board_id=b_mod.id, thread_id=t.id, content="Reply on bumplocked", ip="198.51.100.32")
+        t.refresh_from_db()
+        self.assertEqual(t.last_bumped, frozen_ts)
+
+        # 2. Cyclical thread prunes oldest non-OP replies when exceeding bump_limit (3)
+        self.client.post(reverse("board:mod_toggle_thread", args=[b_mod.uri, t.id, "bumplock"]))  # un-bumplock
+        self.client.post(reverse("board:mod_toggle_thread", args=[b_mod.uri, t.id, "cycle"]))
+        t.refresh_from_db()
+        self.assertTrue(t.is_cyclical)
+        with patch("board.services.check_ip_reputation"):
+            newest = create_post(board_id=b_mod.id, thread_id=t.id, content="Newest cyclical reply", ip="198.51.100.33")
+        t.refresh_from_db()
+        self.assertEqual(t.post_count, 3)  # OP + 2 newest replies
+        self.assertFalse(Post.objects.filter(id=spam_r1.id).exists())
+        self.assertTrue(Post.objects.filter(id=op.id).exists())
+        self.assertTrue(Post.objects.filter(id=newest.id).exists())
+
+        # 3. Retroactive [S] spoiler toggle
+        self.assertFalse(op.is_spoiler)
+        r_sp = self.client.post(reverse("board:mod_spoiler", args=[b_mod.uri]), {"post_id": str(op.id)})
+        self.assertEqual(r_sp.status_code, 302)
+        op.refresh_from_db()
+        self.assertTrue(op.is_spoiler)
+        self.assertTrue(AuditLog.objects.filter(action="toggle_spoiler", target_post_num=op.post_num).exists())
+
+        # 4. Hashed-Poster Dossier + Staff Notes
+        dossier_url = reverse("board:mod_poster_dossier", args=[spam_r2.ip_hash])
+        r_dos = self.client.get(dossier_url)
+        self.assertEqual(r_dos.status_code, 200)
+        self.assertContains(r_dos, spam_r2.ip_hash)
+        self.assertContains(r_dos, "Same poster on other board")
+
+        r_add_note = self.client.post(dossier_url, {"note": "Known flooder watch", "board_uri": b_mod.uri})
+        self.assertEqual(r_add_note.status_code, 302)
+        note = PosterNote.objects.get(ip_hash=spam_r2.ip_hash)
+        self.assertEqual(note.note, "Known flooder watch")
+
+        r_del_note = self.client.post(reverse("board:mod_delete_poster_note", args=[spam_r2.ip_hash, note.id]))
+        self.assertEqual(r_del_note.status_code, 302)
+        self.assertFalse(PosterNote.objects.filter(id=note.id).exists())
+
+        # Anonymous user cannot view poster dossier
+        self.client.logout()
+        self.assertEqual(self.client.get(dossier_url).status_code, 302)
+
+        # 5. [D+] board purge vs [D++] global purge
+        self.client.force_login(self.superuser)
+        with patch("board.services.check_ip_reputation"):
+            extra_m = create_post(board_id=b_mod.id, thread_id=t.id, content="Another spammer reply", ip="198.51.100.31")
+        r_purge_board = self.client.post(
+            reverse("board:mod_purge_poster", args=[b_mod.uri]),
+            {"post_id": str(extra_m.id), "scope": "board"},
+        )
+        self.assertEqual(r_purge_board.status_code, 302)
+        self.assertFalse(Post.objects.filter(board=b_mod, ip_hash=other_op.ip_hash).exists())
+        # Board-scoped purge leaves other board untouched
+        self.assertTrue(Post.objects.filter(id=other_op.id).exists())
+
+        # Global [D++] purge removes across all boards
+        r_purge_global = self.client.post(
+            reverse("board:mod_purge_poster", args=[b_mod.uri]),
+            {"ip_hash": other_op.ip_hash, "scope": "global"},
+        )
+        self.assertEqual(r_purge_global.status_code, 302)
+        self.assertFalse(Post.objects.filter(id=other_op.id).exists())
+
+    # --- 26. Community Extras & Progressive QoL (Poster IDs, Multi-File, Overboard, RSS, (You), Stats) ---
+
+    def test_community_extras_poster_ids_multifile_overboard_rss_and_qol(self):
+        """Poster IDs, multi-file uploads, Overboard, RSS 2.0 feeds, (You) cookie, download links, and thread stats work without JS."""
+        from board.models import PostAttachment
+        from board.tasks import process_post_media_task
+
+        b_comm = Board.objects.create(
+            uri="comm",
+            title="Community Test",
+            enable_poster_ids=True,
+            max_files=3,
+            require_file_on_op=False,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            thread_cooldown_seconds=0,
+            reply_cooldown_seconds=0,
+        )
+        b_hidden = Board.objects.create(uri="hidrss", title="Hidden Board", is_hidden=True, require_file_on_op=False)
+        b_staff = Board.objects.create(uri="stfrss", title="Staff Board", staff_only=True, require_file_on_op=False)
+
+        with patch("board.services.check_ip_reputation"):
+            # Hidden & staff threads must never leak into Overboard or site RSS
+            create_post(board_id=b_hidden.id, subject="Hidden Secret", content="Never show publicly", ip="198.51.100.40")
+            create_post(board_id=b_staff.id, subject="Staff Secret", content="Staff only text", ip="198.51.100.41")
+
+            # 1. Multi-file upload via HTTP POST (sets pyuchan_own_posts cookie too!)
+            img1 = SimpleUploadedFile("first_art.png", _make_png_bytes(20, 20), content_type="image/png")
+            img2 = SimpleUploadedFile("second_art.png", _make_png_bytes(24, 24), content_type="image/png")
+            r_new = self.client.post(
+                reverse("board:index", args=[b_comm.uri]),
+                {"subject": "Multi-file & IDs", "content": "OP with two images", "file": [img1, img2]},
+                REMOTE_ADDR="198.51.100.42",
+            )
+            self.assertEqual(r_new.status_code, 302)
+            self.assertIn("pyuchan_own_posts", r_new.cookies)
+
+            op = Post.objects.get(board=b_comm, is_op=True)
+            atts = list(PostAttachment.objects.filter(post=op))
+            self.assertEqual(len(atts), 1)
+            self.assertEqual(atts[0].file_name, "second_art.png")
+
+            # Run media task synchronously to verify thumbnail generation on both primary & attachment
+            process_post_media_task.call_local(op.id)
+            op.refresh_from_db()
+            atts[0].refresh_from_db()
+            self.assertTrue(bool(op.thumbnail))
+            self.assertTrue(bool(atts[0].thumbnail))
+
+            # Exceeding max_files=3 is rejected
+            too_many = [
+                SimpleUploadedFile(f"f{i}.png", _make_png_bytes(10 + i, 10 + i), content_type="image/png")
+                for i in range(4)
+            ]
+            r_too_many = self.client.post(
+                reverse("board:thread", args=[b_comm.uri, op.thread_id]),
+                {"content": "Too many files", "file": too_many},
+                REMOTE_ADDR="198.51.100.43",
+            )
+            self.assertEqual(r_too_many.status_code, 200)
+            self.assertContains(r_too_many, "at most 3 file(s)")
+
+            # Second poster replies quoting OP (triggers >>OP (You) for OP's browser cookie!)
+            rep_other = create_post(
+                board_id=b_comm.id,
+                thread_id=op.thread_id,
+                content=f">>{op.post_num}\nNice double upload!",
+                ip="198.51.100.44",
+            )
+
+        # 2. Thread view checks: multi-file grid, download="..." links, Poster IDs, (You), and Thread Stats
+        thread_url = reverse("board:thread", args=[b_comm.uri, op.thread_id])
+        r_th = self.client.get(thread_url)
+        self.assertEqual(r_th.status_code, 200)
+        self.assertContains(r_th, 'class="multi-media-grid"')
+        self.assertContains(r_th, 'download="first_art.png"')
+        self.assertContains(r_th, 'download="second_art.png"')
+        self.assertContains(r_th, '<span class="own-post-tag">(You)</span>')
+        self.assertContains(r_th, f"&gt;&gt;{op.post_num} (OP) (You)")
+        # Thread stats: 1 reply, 2 images, 2 unique posters, page 1
+        self.assertContains(r_th, '<strong id="stat-replies">1</strong>')
+        self.assertContains(r_th, '<strong id="stat-images">2</strong>')
+        self.assertContains(r_th, '<strong id="stat-posters">2</strong>')
+        self.assertContains(r_th, '<strong id="stat-page">1</strong>')
+
+        # Poster ID deterministic check + server-side ?highlight_id= no-JS highlighting
+        op_pid = r_th.context["posts"][0]["poster_id"]["id"]
+        rep_pid = r_th.context["posts"][1]["poster_id"]["id"]
+        self.assertNotEqual(op_pid, rep_pid)
+        r_hl = self.client.get(f"{thread_url}?highlight_id={op_pid}")
+        self.assertContains(r_hl, "poster-highlighted")
+
+        # JSON API includes extra_files and poster id
+        r_api = self.client.get(reverse("board:api_thread", args=[b_comm.uri, op.thread_id]))
+        api_posts = r_api.json()["posts"]
+        self.assertEqual(api_posts[0]["id"], op_pid)
+        self.assertEqual(len(api_posts[0]["extra_files"]), 1)
+        self.assertEqual(api_posts[0]["extra_files"][0]["filename"], "second_art")
+
+        # 3. Overboard shows public thread and excludes hidden/staff boards
+        r_ob = self.client.get(reverse("board:overboard"))
+        self.assertEqual(r_ob.status_code, 200)
+        self.assertContains(r_ob, "Multi-file &amp; IDs")
+        self.assertNotContains(r_ob, "Hidden Secret")
+        self.assertNotContains(r_ob, "Staff Secret")
+
+        # 4. RSS 2.0 feeds (site-wide + per-board + staff_only access control)
+        r_site_rss = self.client.get(reverse("board:site_rss"))
+        self.assertEqual(r_site_rss.status_code, 200)
+        self.assertIn("application/rss+xml", r_site_rss["Content-Type"])
+        self.assertContains(r_site_rss, "<rss version=\"2.0\">")
+        self.assertContains(r_site_rss, "Multi-file &amp; IDs")
+        self.assertNotContains(r_site_rss, "Hidden Secret")
+        self.assertNotContains(r_site_rss, "Staff Secret")
+
+        r_board_rss = self.client.get(reverse("board:board_rss", args=[b_comm.uri]))
+        self.assertEqual(r_board_rss.status_code, 200)
+        self.assertContains(r_board_rss, "Multi-file &amp; IDs")
+
+        # Staff-only board RSS blocked for anonymous, allowed private/no-store for staff
+        self.assertEqual(self.client.get(reverse("board:board_rss", args=[b_staff.uri])).status_code, 403)
+        self.client.force_login(self.superuser)
+        r_stf_rss = self.client.get(reverse("board:board_rss", args=[b_staff.uri]))
+        self.assertEqual(r_stf_rss.status_code, 200)
+        self.assertIn("private", r_stf_rss.get("Cache-Control", ""))
+        self.assertContains(r_stf_rss, "Staff Secret")
+        self.assertTrue(rep_other.id > 0)
+
+    def test_max_file_size_parser_accepts_mib_bytes_and_unit_strings(self):
+        from board.conf import MAX_FILE_SIZE, parse_file_size_bytes
+
+        self.assertEqual(MAX_FILE_SIZE, 20 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes(20), 20 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes(110), 110 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes(2.5), int(2.5 * 1024 * 1024))
+        self.assertEqual(parse_file_size_bytes(20 * 1024 * 1024), 20 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes(512 * 1024), 512 * 1024)
+        self.assertEqual(parse_file_size_bytes("110MB"), 110 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes("110 MiB"), 110 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes("512KB"), 512 * 1024)
+        self.assertEqual(parse_file_size_bytes("1GB"), 1024 * 1024 * 1024)
+        self.assertEqual(parse_file_size_bytes("20971520B"), 20 * 1024 * 1024)
+
+        # MAX_FILES_PER_POST defaults to 10 and caps Board.max_files cleanly
+        from board.conf import MAX_FILES_PER_POST
+        self.assertEqual(MAX_FILES_PER_POST, 10)
+        b_five = Board.objects.create(uri="five", title="Five Files", max_files=5)
+        self.assertEqual(b_five.effective_max_files, 5)
+        b_over = Board.objects.create(uri="over", title="Over Cap", max_files=25)
+        self.assertEqual(b_over.effective_max_files, 10)
+
+    def test_multifile_grid_columns_filename_trimming_and_blob_csp(self):
+        """Multi-file posts stack 5 per row, trim long filenames preserving extensions, and CSP allows blob: upload previews."""
+        from board.templatetags.board_tags import trim_filename
+
+        long_name = "__hatsune_miku_vocaloid_drawn_by_hakai_orz__0fcfb784b87957c985ecb26941be23508.png"
+        trimmed = trim_filename(long_name, 22)
+        self.assertLessEqual(len(trimmed), 22)
+        self.assertTrue(trimmed.endswith("\u2026.png"))
+        self.assertTrue(trim_filename("very_long_filename_sample_image.jpg", 22).endswith("\u2026.jpg"))
+        self.assertEqual(trim_filename("008.jpg", 22), "008.jpg")
+        self.assertEqual(trim_filename("noextensionfilenameverylongstring", 16), "noextensionfile\u2026")
+
+        b_grid = Board.objects.create(
+            uri="grid",
+            title="Grid Test",
+            max_files=10,
+            require_file_on_op=False,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+        )
+
+        # Post with 6 files (including a very long filename) -> data-cols="5"
+        files_six = [
+            SimpleUploadedFile(long_name, _make_png_bytes(16, 16), content_type="image/png"),
+        ] + [
+            SimpleUploadedFile(f"img_{i:02d}.png", _make_png_bytes(16 + i, 16 + i), content_type="image/png")
+            for i in range(2, 7)
+        ]
+        with patch("board.services.check_ip_reputation"), patch("board.services.process_post_media_task"):
+            r_six = self.client.post(
+                reverse("board:index", args=[b_grid.uri]),
+                {"subject": "Six files", "content": "Six attachments", "file": files_six},
+                REMOTE_ADDR="198.51.100.70",
+            )
+        self.assertEqual(r_six.status_code, 302)
+        op = Post.objects.get(board=b_grid, is_op=True)
+
+        # Reply with 2 files -> data-cols="2"
+        files_two = [
+            SimpleUploadedFile("alpha.png", _make_png_bytes(14, 14), content_type="image/png"),
+            SimpleUploadedFile("beta.png", _make_png_bytes(15, 15), content_type="image/png"),
+        ]
+        with patch("board.services.check_ip_reputation"), patch("board.services.process_post_media_task"):
+            r_two = self.client.post(
+                reverse("board:thread", args=[b_grid.uri, op.thread_id]),
+                {"content": "Two attachments", "file": files_two},
+                REMOTE_ADDR="198.51.100.71",
+            )
+        self.assertEqual(r_two.status_code, 302)
+
+        # Single-file reply with a very long filename -> trimmed to 40 chars so [↓] and size stay visible
+        single_long = "__original_generated_by_lindgren_using_ether_moonlight_mix__e6d80d544a3a68953ea054940dbbcb5f.png"
+        single_trimmed = trim_filename(single_long, 40)
+        with patch("board.services.check_ip_reputation"), patch("board.services.process_post_media_task"):
+            r_one = self.client.post(
+                reverse("board:thread", args=[b_grid.uri, op.thread_id]),
+                {
+                    "content": "Single long filename",
+                    "file": SimpleUploadedFile(single_long, _make_png_bytes(18, 18), content_type="image/png"),
+                },
+                REMOTE_ADDR="198.51.100.72",
+            )
+        self.assertEqual(r_one.status_code, 302)
+
+        r_page = self.client.get(reverse("board:thread", args=[b_grid.uri, op.thread_id]))
+        self.assertEqual(r_page.status_code, 200)
+        self.assertIn("img-src 'self' data: blob:;", r_page["Content-Security-Policy"])
+        self.assertContains(r_page, 'class="multi-media-grid" data-cols="5"')
+        self.assertContains(r_page, 'class="multi-media-grid" data-cols="2"')
+        self.assertContains(r_page, f'title="{long_name}"')
+        self.assertContains(r_page, f'download="{long_name}"')
+        self.assertContains(r_page, f">{trimmed}<")
+        self.assertContains(r_page, f'title="{single_long}"')
+        self.assertContains(r_page, f'download="{single_long}"')
+        self.assertContains(r_page, f">{single_trimmed}<")
+
+    def test_post_date_fuzzy_relative_time_tooltip(self):
+        """Post timestamps include a fuzzy relative time hover tooltip (server-rendered for no-JS)."""
+        from datetime import datetime, timezone as py_tz
+        from board.templatetags.board_tags import format_fuzzy_time, post_date
+
+        now = datetime(2027, 1, 1, 12, 0, 0, tzinfo=py_tz.utc)
+        self.assertEqual(format_fuzzy_time(now - timedelta(seconds=15), now=now), "just now")
+        self.assertEqual(format_fuzzy_time(now - timedelta(seconds=60), now=now), "1 minute ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(minutes=12), now=now), "12 minutes ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(minutes=60), now=now), "1 hour ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(hours=2), now=now), "2 hours ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(hours=24), now=now), "1 day ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(days=3), now=now), "3 days ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(days=32), now=now), "1 month ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(days=95), now=now), "3 months ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(days=400), now=now), "1 year ago")
+        self.assertEqual(format_fuzzy_time(now - timedelta(days=800), now=now), "2 years ago")
+        # Future timestamps (e.g. ban expiry)
+        self.assertEqual(format_fuzzy_time(now + timedelta(hours=3), now=now), "in 3 hours")
+        self.assertEqual(format_fuzzy_time(now + timedelta(days=5), now=now), "in 5 days")
+
+        # Rendered span includes title="..." for no-JS hover
+        rendered = post_date(timezone.now() - timedelta(days=3))
+        self.assertIn('class="post-date" data-utc="', rendered)
+        self.assertIn('title="3 days ago"', rendered)
+
+        # Thread page renders the tooltip on real posts
+        thread, op, _ = self._create_thread_with_reply(ip="198.51.100.99")
+        Post.objects.filter(pk=op.pk).update(created_at=timezone.now() - timedelta(hours=2))
+        r_th = self.client.get(reverse("board:thread", args=[self.board_a.uri, thread.id]))
+        self.assertEqual(r_th.status_code, 200)
+        self.assertContains(r_th, 'title="2 hours ago"')
+
+    def test_sync_upload_dimensions_and_multifile_regenerate_thumbnails(self):
+        """Image dimensions (including JXL and EXIF-rotated JPEG) populate synchronously on upload, and regenerate_thumbnails backfills PostAttachments."""
+        from board.jxl import JXL_AVAILABLE
+        from board.models import PostAttachment
+
+        b_dim = Board.objects.create(
+            uri="dimtest",
+            title="Dimensions Test",
+            max_files=5,
+            require_file_on_op=False,
+            captcha_on_thread=False,
+            captcha_on_reply=False,
+            strip_metadata=False,
+        )
+
+        # Rotated 32x20 JPEG (orientation=6 -> displayed 20x32)
+        rot_im = Image.new("RGB", (32, 20), (40, 120, 200))
+        exif = rot_im.getexif()
+        exif[0x0112] = 6
+        rot_buf = io.BytesIO()
+        rot_im.save(rot_buf, format="JPEG", exif=exif.tobytes())
+        rot_file = SimpleUploadedFile("rotated.jpg", rot_buf.getvalue(), content_type="image/jpeg")
+
+        extra_files = [
+            SimpleUploadedFile("extra.png", _make_png_bytes(44, 28), content_type="image/png"),
+        ]
+        if JXL_AVAILABLE:
+            jxl_im = Image.new("RGB", (48, 32), (80, 180, 120))
+            jxl_buf = io.BytesIO()
+            jxl_im.save(jxl_buf, format="JXL", lossless=True)
+            extra_files.append(
+                SimpleUploadedFile("sample.jxl", jxl_buf.getvalue(), content_type="image/jxl")
+            )
+
+        # Huey media task patched out: dimensions must still be set immediately on upload
+        with patch("board.services.check_ip_reputation"), patch("board.services.process_post_media_task"):
+            op = create_post(
+                board_id=b_dim.id,
+                content="Sync dimensions check",
+                file=rot_file,
+                extra_files=extra_files,
+                ip="198.51.100.81",
+            )
+
+        self.assertEqual((op.image_width, op.image_height), (20, 32))
+        self.assertFalse(bool(op.thumbnail))
+        atts = list(PostAttachment.objects.filter(post=op).order_by("order"))
+        self.assertEqual((atts[0].image_width, atts[0].image_height), (44, 28))
+        self.assertFalse(bool(atts[0].thumbnail))
+        if JXL_AVAILABLE:
+            self.assertEqual((atts[1].image_width, atts[1].image_height), (48, 32))
+            self.assertFalse(bool(atts[1].thumbnail))
+
+        # Simulate stale Huey worker: primary image already has a thumbnail, but attachments do not
+        from board.tasks import _process_single_media_record
+        _process_single_media_record(op, b_dim, is_attachment=False)
+        op.refresh_from_db()
+        self.assertTrue(bool(op.thumbnail))
+        atts[0].refresh_from_db()
+        self.assertFalse(bool(atts[0].thumbnail))
+
+        # regenerate_thumbnails must detect the post via its missing PostAttachment thumbnails
+        out_dry = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", b_dim.uri, "--dry-run", stdout=out_dry)
+        self.assertIn("1 post(s) would be processed", out_dry.getvalue())
+
+        out_run = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", b_dim.uri, stdout=out_run)
+        self.assertIn("Regenerated 1 thumbnail(s)", out_run.getvalue())
+
+        for att in PostAttachment.objects.filter(post=op):
+            self.assertTrue(bool(att.thumbnail))
+            self.assertTrue(os.path.isfile(att.thumbnail.path))
+
+        # Subsequent run skips cleanly
+        out_skip = io.StringIO()
+        call_command("regenerate_thumbnails", "--board", b_dim.uri, stdout=out_skip)
+        self.assertIn("Regenerated 0 thumbnail(s) (skipped=1", out_skip.getvalue())
+
+    def test_precommit_audit_security_and_regression_fixes(self):
+        """Verifies all 11 pre-commit audit fixes: dossier/PosterNote perms, multi-file ban/dupe/search/deleted, RSS XML control chars, bump rollback cap, admin bump rollback, API prefetch/counts, and overboard reply metadata."""
+        import xml.etree.ElementTree as ET
+        from django.contrib.auth.models import Permission
+        from django.test.client import RequestFactory
+        from django.contrib.admin.sites import AdminSite
+        from board.admin import PosterNoteAdmin
+        from board.models import BannedFile, PostAttachment, PosterNote
+        from board.services import DuplicateFileException
+
+        b1 = Board.objects.create(
+            uri="aud1", title="Audit One", max_files=5, bump_limit=3,
+            require_file_on_op=False, captcha_on_thread=False, captcha_on_reply=False,
+            thread_cooldown_seconds=0, reply_cooldown_seconds=0, enable_poster_ids=True,
+        )
+        b2 = Board.objects.create(
+            uri="aud2", title="Audit Two", max_files=5,
+            require_file_on_op=False, captcha_on_thread=False, captcha_on_reply=False,
+            thread_cooldown_seconds=0, reply_cooldown_seconds=0,
+        )
+
+        # Create multi-file post with control char in content (for RSS) and unique attachment filename (for search)
+        png_a = _make_png_bytes(16, 16)
+        png_b = _make_png_bytes(22, 18)
+        with patch("board.services.check_ip_reputation"), patch("board.services.process_post_media_task"):
+            op = create_post(
+                board_id=b1.id,
+                subject="Audit\x0bSubject",
+                content="Body with\x0cillegal\x07xml control chars",
+                file=SimpleUploadedFile("primary_aud.png", png_a, content_type="image/png"),
+                extra_files=[SimpleUploadedFile("needle_attachment_xyz.png", png_b, content_type="image/png")],
+                ip="198.51.100.120",
+            )
+            # Duplicate-file cooldown catches re-uploading an attachment's file hash!
+            with self.assertRaises(DuplicateFileException):
+                create_post(
+                    board_id=b1.id,
+                    thread_id=op.thread_id,
+                    content="Re-uploading extra attachment hash",
+                    file=SimpleUploadedFile("reup.png", png_b, content_type="image/png"),
+                    ip="198.51.100.120",
+                )
+
+            # Reply with admin capcode & sage + attachment (for overboard + API image count + bump rollback)
+            rep1 = create_post(
+                board_id=b1.id, thread_id=op.thread_id,
+                content="Mod reply", email="sage", capcode="mod", is_staff=True,
+                file=SimpleUploadedFile("r1_a.png", _make_png_bytes(12, 12), content_type="image/png"),
+                extra_files=[SimpleUploadedFile("r1_b.png", _make_png_bytes(13, 13), content_type="image/png")],
+                ip="198.51.100.121",
+            )
+
+        # 1. RSS XML is strictly valid (control chars stripped)
+        r_rss = self.client.get(reverse("board:board_rss", args=[b1.uri]))
+        self.assertEqual(r_rss.status_code, 200)
+        root = ET.fromstring(r_rss.content)
+        self.assertEqual(root.tag, "rss")
+
+        # 2. Board search finds extra PostAttachment filename
+        r_search = self.client.get(reverse("board:search", args=[b1.uri]), {"q": "needle_attachment_xyz"})
+        self.assertEqual(r_search.status_code, 200)
+        self.assertContains(r_search, "Audit")
+
+        # 3. Overboard renders capcode and [sage] on reply previews
+        r_ob = self.client.get(reverse("board:overboard"))
+        self.assertContains(r_ob, "capcode-mod")
+        self.assertContains(r_ob, "[sage]")
+
+        # 4. API thread counts both Post.image and PostAttachment.image on replies (constant 3 queries, zero N+1)
+        with self.assertNumQueries(3):
+            r_api = self.client.get(reverse("board:api_thread", args=[b1.uri, op.thread_id]))
+        self.assertEqual(r_api.status_code, 200)
+        self.assertEqual(r_api.json()["posts"][0]["images"], 2)
+
+        # 5. Read-only zero-perm staff blocked from Poster Dossier GET, POST, and note delete
+        ro_staff = User.objects.create_user(username="ro_dossier_mod", password="pw", is_staff=True)
+        global_note = PosterNote.objects.create(ip_hash=op.ip_hash, board=None, staff_user=self.superuser, note="Global note")
+        dossier_url = reverse("board:mod_poster_dossier", args=[op.ip_hash])
+        del_note_url = reverse("board:mod_delete_poster_note", args=[op.ip_hash, global_note.id])
+
+        self.client.force_login(ro_staff)
+        self.assertEqual(self.client.get(dossier_url).status_code, 403)
+        self.assertEqual(self.client.post(dossier_url, {"note": "Sneaky"}).status_code, 403)
+        self.assertEqual(self.client.post(del_note_url).status_code, 403)
+
+        # 6. Board-scoped mod with PosterNote perms cannot change/delete global PosterNote in admin or frontend
+        scoped_mod = User.objects.create_user(username="scoped_note_mod", password="pw", is_staff=True)
+        for codename in ("view_posternote", "add_posternote", "change_posternote", "delete_posternote", "delete_post"):
+            scoped_mod.user_permissions.add(Permission.objects.get(codename=codename))
+        b1.moderators.add(scoped_mod)
+        b2.moderators.add(scoped_mod)
+
+        note_admin = PosterNoteAdmin(PosterNote, AdminSite())
+        rf = RequestFactory()
+        admin_req = rf.get("/admin/board/posternote/")
+        admin_req.user = scoped_mod
+        self.assertFalse(note_admin.has_change_permission(admin_req, global_note))
+        self.assertFalse(note_admin.has_delete_permission(admin_req, global_note))
+
+        # Frontend dossier shows [D+] for BOTH assigned boards (not only first)
+        self.client.force_login(scoped_mod)
+        r_dos_scoped = self.client.get(dossier_url)
+        self.assertEqual(r_dos_scoped.status_code, 200)
+        self.assertContains(r_dos_scoped, f"Purge on /{b1.uri}/")
+        self.assertContains(r_dos_scoped, f"Purge on /{b2.uri}/")
+        self.assertEqual(self.client.post(del_note_url).status_code, 403)
+
+        # 7. Multi-file ban_file_hash bans ALL hashes (primary + extra attachments)
+        att_hash = PostAttachment.objects.get(post=op).file_hash
+        self.client.force_login(self.superuser)
+        r_ban = self.client.post(
+            reverse("board:mod_ban", args=[b1.uri]),
+            {"post_id": str(op.id), "reason": "Bad bundle", "duration_value": "1", "duration_unit": "days", "ban_file_hash": "on"},
+        )
+        self.assertEqual(r_ban.status_code, 302)
+        self.assertTrue(BannedFile.objects.filter(file_hash=op.file_hash).exists())
+        self.assertTrue(BannedFile.objects.filter(file_hash=att_hash).exists())
+
+        # 8. File-only delete on multi-file post renders [File Deleted] ONCE, not twice
+        r_fdel = self.client.post(
+            reverse("board:mod_delete", args=[b1.uri]),
+            {"delete_post": str(op.id), "file_only": "on"},
+        )
+        self.assertEqual(r_fdel.status_code, 302)
+        r_after = self.client.get(reverse("board:thread", args=[b1.uri, op.thread_id]))
+        self.assertEqual(r_after.content.decode("utf-8").count("[File Deleted]"), 1)
+
+        # 9. recalculate_thread_bump never bumps a thread forward when deleting an older reply past bump_limit
+        with patch("board.services.check_ip_reputation"):
+            op2 = create_post(board_id=b1.id, content="Bump limit cap OP", ip="198.51.100.130")
+            r_b1 = create_post(board_id=b1.id, thread_id=op2.thread_id, content="r1", ip="198.51.100.131")
+            r_b2 = create_post(board_id=b1.id, thread_id=op2.thread_id, content="r2", ip="198.51.100.132")
+            r_b3 = create_post(board_id=b1.id, thread_id=op2.thread_id, content="r3 past limit", ip="198.51.100.133")
+        t2 = Thread.objects.get(id=op2.thread_id)
+        t_cap = timezone.now() - timedelta(minutes=20)
+        Post.objects.filter(pk=r_b1.pk).update(created_at=t_cap - timedelta(minutes=10))
+        Post.objects.filter(pk=r_b2.pk).update(created_at=t_cap)
+        Post.objects.filter(pk=r_b3.pk).update(created_at=t_cap + timedelta(minutes=15))
+        Thread.objects.filter(pk=t2.pk).update(last_bumped=t_cap)
+        # Deleting r_b1 must NOT advance last_bumped to r_b3's later timestamp
+        self.client.post(reverse("board:mod_delete", args=[b1.uri]), {"delete_post": str(r_b1.id)})
+        t2.refresh_from_db()
+        self.assertLessEqual(t2.last_bumped, t_cap)
+
+        # 10. PostAdmin.delete_model also triggers anti-bump-flood rollback
+        from board.admin import PostAdmin
+        with patch("board.services.check_ip_reputation"):
+            op3 = create_post(board_id=b2.id, content="Admin rollback OP", ip="198.51.100.140")
+            r_adm = create_post(board_id=b2.id, thread_id=op3.thread_id, content="Spam bump", ip="198.51.100.141")
+        t3 = Thread.objects.get(id=op3.thread_id)
+        old_op_ts = timezone.now() - timedelta(hours=2)
+        Thread.objects.filter(pk=t3.pk).update(created_at=old_op_ts)
+        Post.objects.filter(pk=op3.pk).update(created_at=old_op_ts)
+        post_admin = PostAdmin(Post, AdminSite())
+        del_req = rf.post(f"/admin/board/post/{r_adm.id}/delete/")
+        del_req.user = self.superuser
+        post_admin.delete_model(del_req, r_adm)
+        t3.refresh_from_db()
+        self.assertEqual(t3.last_bumped, old_op_ts)
+        self.assertTrue(rep1.id > 0)

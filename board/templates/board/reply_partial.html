@@ -1,6 +1,6 @@
 {% load static board_tags %}
-<div class="reply-container" id="p{{ item.post.post_num }}">
-    <div class="reply">
+<div class="reply-container" id="p{{ item.post.post_num }}" data-post-num="{{ item.post.post_num }}"{% if item.poster_id %} data-poster-id="{{ item.poster_id.id }}"{% endif %}>
+    <div class="reply{% if item.is_own %} own-post{% endif %}{% if item.is_highlighted_poster %} poster-highlighted{% endif %}">
         <div class="reply-meta">
             <a href="javascript:void(0);" class="qol-btn hide-post-btn js-only" data-hide-type="post" data-hide-key="{{ board.uri }}:p{{ item.post.post_num }}" data-hide-label="Post No. {{ item.post.post_num }}" title="Hide post">[−]</a>
             <input type="checkbox" name="delete_post" value="{{ item.post.id }}">
@@ -16,6 +16,14 @@
             {% endif %}
             {% if item.post.tripcode %}<span class="post-tripcode">{{ item.post.tripcode }}</span>{% endif %}
             {% if item.post.safe_email_href %}</a>{% endif %}
+            {% if item.is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+            {% if item.poster_id %}
+                <a href="{% if is_index %}{% url 'board:thread' board.uri item.post.thread_id %}?highlight_id={{ item.poster_id.id }}{% elif highlight_id == item.poster_id.id %}{% url 'board:thread' board.uri item.post.thread_id %}{% else %}?highlight_id={{ item.poster_id.id }}{% endif %}"
+                   class="poster-id-badge"
+                   data-poster-id="{{ item.poster_id.id }}"
+                   style="background: {{ item.poster_id.bg }}; color: {{ item.poster_id.fg }};"
+                   title="Highlight all posts by ID {{ item.poster_id.id }}">ID: {{ item.poster_id.id }}</a>
+            {% endif %}
             {% if item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
             {{ item.post.created_at|post_date }}
             {% if is_index %}
@@ -40,51 +48,10 @@
                 </span>
             {% endif %}
 
-            {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
-                <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                    {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#ban" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Ban</a>]{% endif %}
-                    {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#warn" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Warn</a>]{% endif %}
-                </span>
-            {% endif %}
+            {% include 'board/mod_post_controls_partial.html' with post=item.post board=board can_mod_board=can_mod_board %}
         </div>
 
-        {% if item.post.image %}
-            <div class="file-info">
-                File: <a href="{{ item.post.image.url }}" target="_blank">{{ item.post.file_name }}</a>
-                ({{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %}{% if item.post.formatted_duration %}, {{ item.post.formatted_duration }}{% endif %})
-                {% if item.post.is_spoiler %}
-                    <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
-                {% endif %}
-            </div>
-            {% include 'board/metadata_viewer_partial.html' with post=item.post board=board %}
-            <div class="reply-media">
-                {% if item.post.is_video %}
-                    <details class="inline-media">
-                        <summary>
-                            <img src="{{ item.post.thumbnail_url }}" alt="No. {{ item.post.post_num }}">
-                        </summary>
-                        <div>
-                            <span class="close-video-btn js-only">[Close Video]</span>
-                            <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
-                            <video controls loop class="inline-video">
-                                <source src="{{ item.post.image.url }}">
-                            </video>
-                        </div>
-                    </details>
-                {% else %}
-                    <a href="{{ item.post.image.url }}" target="_blank">
-                        <img src="{{ item.post.thumbnail_url }}" alt="No. {{ item.post.post_num }}" {% if item.post.is_non_image %}class="file-icon"{% endif %}>
-                    </a>
-                {% endif %}
-            </div>
-            {% if item.post.is_playable_audio %}
-                <audio controls preload="none" class="inline-audio" src="{{ item.post.image.url }}"></audio>
-            {% endif %}
-        {% elif item.post.is_file_deleted %}
-            <div class="file-info">
-                <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>
-            </div>
-        {% endif %}
+        {% include 'board/post_media_partial.html' with post=item.post board=board is_op=False %}
 
         <div class="post-content">
             {{ item.content|safe }}

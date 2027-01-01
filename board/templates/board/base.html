@@ -18,8 +18,15 @@
     </script>
     <title>{% block title %}{% if board %}/{{ board.uri }}/ - {{ board.title }} - {{ site_title }}{% else %}{{ site_title }}{% endif %}{% endblock %}</title>
     <link rel="icon" href="{% static 'board/img/favicon.ico' %}" type="image/x-icon">
+    {% if enable_rss_feeds %}
+        {% if board and not board.staff_only %}
+            <link rel="alternate" type="application/rss+xml" title="/{{ board.uri }}/ - {{ board.title }} RSS" href="{% url 'board:board_rss' board.uri %}">
+        {% else %}
+            <link rel="alternate" type="application/rss+xml" title="{{ site_title }} RSS" href="{% url 'board:site_rss' %}">
+        {% endif %}
+    {% endif %}
     <!-- Server-resolved Style Sheet: Honors pyuchan_style cookie without JS, falls back to board default -->
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=37">
     <noscript><style>.js-only { display: none !important; } .k-more-opts { display: table-row !important; }</style></noscript>
     <script>
         (function() {
@@ -31,7 +38,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=34';
+                link.href = baseUrl + (validStyles[style] || 'burichan.css') + '?v=37';
             }
         })();
     </script>
@@ -41,7 +48,7 @@
     <!-- Top Global Board Strip -->
     <div class="board-nav-strip" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px;">
         <div>
-            [ <a href="/">home</a> / <a href="{% url 'board:public_bans' %}">bans</a> ]
+            [ <a href="/">home</a>{% if enable_overboard %} / <a href="{% url 'board:overboard' %}">overboard</a>{% endif %} / <a href="{% url 'board:public_bans' %}">bans</a> ]
             {% if all_boards %}
                 [
                 {% for b in all_boards %}
@@ -51,7 +58,35 @@
             {% endif %}
         </div>
         <div class="js-only" style="font-size: 8.5pt;">
+            [ <a href="javascript:void(0);" id="filter-toggle-btn">Filters (<span id="filter-count">0</span>)</a> ]
             [ <a href="javascript:void(0);" id="watcher-toggle-btn">Watcher (<span id="watcher-count">0</span>)</a> ]
+        </div>
+    </div>
+
+    <!-- Client-Side Post Filter Panel (.js-only) -->
+    <div id="filter-panel" class="js-only">
+        <div id="filter-header">
+            <span>Post Filters (Regex)</span>
+            <a href="javascript:void(0);" id="filter-close-btn" style="font-weight: bold;">&times;</a>
+        </div>
+        <div id="filter-body">
+            <div style="display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 6px;">
+                <select id="filter-field" style="font-size: 8.5pt;">
+                    <option value="any">Any</option>
+                    <option value="body">Comment</option>
+                    <option value="name">Name</option>
+                    <option value="trip">Tripcode</option>
+                    <option value="subject">Subject</option>
+                    <option value="filename">Filename</option>
+                    <option value="poster_id">Poster ID</option>
+                </select>
+                <input type="text" id="filter-pattern" placeholder="Text or /regex/" size="20" style="font-size: 8.5pt; flex: 1;">
+                <button type="button" id="filter-add-btn" style="font-size: 8.5pt;">Add</button>
+            </div>
+            <label style="font-size: 8pt; display: block; margin-bottom: 6px;">
+                <input type="checkbox" id="filter-use-regex"> Treat as regular expression
+            </label>
+            <ul id="filter-list"></ul>
         </div>
     </div>
 
@@ -80,7 +115,7 @@
 
     <!-- Centered Global Board Nav Strip -->
     <div class="board-nav-strip bottom-nav">
-        [ <a href="/">home</a> / <a href="{% url 'board:public_bans' %}">bans</a> ]
+        [ <a href="/">home</a>{% if enable_overboard %} / <a href="{% url 'board:overboard' %}">overboard</a>{% endif %} / <a href="{% url 'board:public_bans' %}">bans</a> ]
         {% if all_boards %}
             [
             {% for b in all_boards %}
@@ -130,6 +165,40 @@
     </script>
     {% endif %}
 
+    {% if user.is_staff and can_mod_board %}
+    <script>
+        function quickModAction(actionUrl, fields, confirmMsg) {
+            if (confirmMsg && !window.confirm(confirmMsg)) return;
+            var csrfEl = document.querySelector('input[name="csrfmiddlewaretoken"]');
+            var csrfVal = csrfEl ? csrfEl.value : '';
+            if (!csrfVal) {
+                var cm = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
+                if (cm) csrfVal = decodeURIComponent(cm[1]);
+            }
+            var f = document.createElement('form');
+            f.method = 'POST';
+            f.action = actionUrl;
+            f.style.display = 'none';
+            if (csrfVal) {
+                var ci = document.createElement('input');
+                ci.type = 'hidden';
+                ci.name = 'csrfmiddlewaretoken';
+                ci.value = csrfVal;
+                f.appendChild(ci);
+            }
+            Object.keys(fields || {}).forEach(function(k) {
+                var inp = document.createElement('input');
+                inp.type = 'hidden';
+                inp.name = k;
+                inp.value = fields[k];
+                f.appendChild(inp);
+            });
+            document.body.appendChild(f);
+            f.submit();
+        }
+    </script>
+    {% endif %}
+
     <script>
         function refreshCaptcha() {
             fetch('/captcha/?json=1')
@@ -145,12 +214,12 @@
                 .catch(err => console.error("Error refreshing CAPTCHA:", err));
         }
     </script>
-    <script src="{% static 'board/js/localize_time.js' %}?v=3"></script>
+    <script src="{% static 'board/js/localize_time.js' %}?v=4"></script>
     <script src="{% static 'board/js/backlinks.js' %}?v=7"></script>
-    <script src="{% static 'board/js/image_expansion.js' %}?v=3"></script>
-    <script src="{% static 'board/js/quick_reply.js' %}?v=10"></script>
-    <script src="{% static 'board/js/thread_updater.js' %}?v=5"></script>
-    <script src="{% static 'board/js/board_qol.js' %}?v=2"></script>
+    <script src="{% static 'board/js/image_expansion.js' %}?v=4"></script>
+    <script src="{% static 'board/js/quick_reply.js' %}?v=11"></script>
+    <script src="{% static 'board/js/thread_updater.js' %}?v=6"></script>
+    <script src="{% static 'board/js/board_qol.js' %}?v=4"></script>
     <script>
         (function() {
             var styleBaseUrl = "{% static 'board/css/' %}";
@@ -164,7 +233,7 @@
                 }
                 var link = document.getElementById('board-style');
                 if (link) {
-                    link.href = styleBaseUrl + styleMap[styleName] + '?v=34';
+                    link.href = styleBaseUrl + styleMap[styleName] + '?v=37';
                 }
                 if (document.body && document.body.classList.contains('kareha-page')) {
                     document.body.setAttribute('data-kareha-look', styleName);

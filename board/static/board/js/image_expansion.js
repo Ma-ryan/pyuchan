@@ -27,6 +27,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         // Toggle state
         const isExpanded = img.classList.contains('inline-expanded');
+        const multiItem = link.closest('.multi-media-item');
 
         if (isExpanded) {
             // Collapse: restore original thumbnail
@@ -36,6 +37,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             img.classList.remove('inline-expanded');
             link.classList.remove('expanded-parent');
+            if (multiItem) multiItem.classList.remove('multi-media-item-expanded');
         } else {
             // Expand: store thumbnail source and swap with full image
             if (!img.dataset.thumbSrc) {
@@ -44,6 +46,7 @@ document.addEventListener('DOMContentLoaded', () => {
             img.src = fullSrc;
             img.classList.add('inline-expanded');
             link.classList.add('expanded-parent');
+            if (multiItem) multiItem.classList.add('multi-media-item-expanded');
         }
     });
 });

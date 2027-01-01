@@ -9,6 +9,7 @@ from django.views.decorators.http import require_GET
 
 from .models import Board, Post, Thread
 from .parser import build_quote_resolver_map, parse_post_content
+from .services import compute_poster_id
 
 MAX_API_CATALOG_THREADS = 500
 
@@ -58,6 +59,10 @@ def _serialize_post(
         data["trip"] = post.tripcode
     if post.capcode and post.capcode != "none":
         data["capcode"] = post.capcode
+    elif post.board.enable_poster_ids and post.ip_hash:
+        pid_info = compute_poster_id(post.thread_id, post.ip_hash)
+        if pid_info:
+            data["id"] = pid_info["id"]
     if post.subject:
         data["sub"] = post.subject
     if parsed_html:
@@ -85,11 +90,44 @@ def _serialize_post(
     elif post.is_file_deleted:
         data["filedeleted"] = 1
 
+    extra_atts = list(post.attachments.all()) if hasattr(post, "_prefetched_objects_cache") and "attachments" in post._prefetched_objects_cache else list(post.attachments.all())
+    if extra_atts:
+        serialized_extras = []
+        for att in extra_atts:
+            if att.image:
+                ex_base, ex_ext = os.path.splitext(att.file_name or os.path.basename(att.image.name))
+                ex_item = {
+                    "filename": ex_base,
+                    "ext": ex_ext.lower() or att.file_ext,
+                    "fsize": att.file_size,
+                    "file_url": att.image.url,
+                    "tn_url": att.thumbnail_url,
+                }
+                if att.file_hash:
+                    ex_item["sha256"] = att.file_hash
+                if att.image_width:
+                    ex_item["w"] = att.image_width
+                if att.image_height:
+                    ex_item["h"] = att.image_height
+                if att.media_duration:
+                    ex_item["duration"] = att.media_duration
+                if att.is_spoiler:
+                    ex_item["spoiler"] = 1
+                serialized_extras.append(ex_item)
+            elif att.is_file_deleted:
+                serialized_extras.append({"filedeleted": 1})
+        if serialized_extras:
+            data["extra_files"] = serialized_extras
+
     if post.is_op and thread is not None:
         if thread.is_sticky:
             data["sticky"] = 1
         if thread.is_locked:
             data["closed"] = 1
+        if thread.is_bumplocked:
+            data["bumplocked"] = 1
+        if thread.is_cyclical:
+            data["cyclical"] = 1
         if thread.is_archived:
             data["archived"] = 1
             if thread.archived_at:
@@ -125,6 +163,9 @@ def api_boards(request):
                 "max_filesize": b.effective_max_file_size,
                 "max_comment_chars": b.effective_max_body_length,
                 "forced_anon": 1 if b.forced_anonymity else 0,
+                "poster_ids": 1 if b.enable_poster_ids else 0,
+                "max_files": b.effective_max_files,
+                "reject_duplicate_files": b.reject_duplicate_files,
                 "text_only": 0 if b.effective_allow_files else 1,
                 "require_file_on_op": 1 if (b.effective_allow_files and b.require_file_on_op) else 0,
                 "spoilers": 1 if (b.effective_allow_files and b.allow_spoilers) else 0,
@@ -170,6 +211,8 @@ def api_catalog(request, uri):
     op_map = {
         p.thread_id: p
         for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+        .select_related("board")
+        .prefetch_related("attachments")
     } if thread_ids else {}
 
     posts_to_parse = list(op_map.values())
@@ -282,6 +325,8 @@ def api_page(request, uri, page):
     op_map = {
         p.thread_id: p
         for p in Post.objects.filter(thread_id__in=thread_ids, is_op=True)
+        .select_related("board")
+        .prefetch_related("attachments")
     } if thread_ids else {}
 
     all_posts = []
@@ -290,7 +335,12 @@ def api_page(request, uri, page):
         op = op_map.get(t.id)
         if not op:
             continue
-        replies = list(t.posts.filter(is_op=False).order_by("-post_num")[:5])
+        replies = list(
+            t.posts.filter(is_op=False)
+            .select_related("board")
+            .prefetch_related("attachments")
+            .order_by("-post_num")[:5]
+        )
         replies.reverse()
         thread_bundles.append((t, op, replies))
         all_posts.append(op)
@@ -339,11 +389,19 @@ def api_thread(request, uri, thread_id):
     denied = _check_api_board_access(request, thread.board)
     if denied is not None:
         return denied
-    posts = list(thread.posts.order_by("post_num"))
+    posts = list(
+        thread.posts.select_related("board")
+        .prefetch_related("attachments")
+        .order_by("post_num")
+    )
     op_post = posts[0] if posts else None
     op_num = op_post.post_num if op_post else None
 
-    image_count = sum(1 for p in posts if not p.is_op and p.image)
+    image_count = sum(
+        (1 if p.image else 0) + sum(1 for a in p.attachments.all() if a.image)
+        for p in posts
+        if not p.is_op
+    )
     local_map, cross_map, valid_boards = build_quote_resolver_map(posts, uri)
 
     serialized_posts = []

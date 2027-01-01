@@ -148,6 +148,24 @@ def _validate_non_image_magic(f, ext: str) -> None:
             raise forms.ValidationError("The uploaded file is not a valid SPC file.")
 
 
+class _MultiAwareFileInput(forms.FileInput):
+    allow_multiple_selected = True
+
+    def value_from_datadict(self, data, files, name):
+        # Return the primary uploaded file to FileField.to_python so single-file
+        # and multi-file POSTs both pass standard FileField coercion; PostForm.clean_file()
+        # validates all uploaded files via files.getlist(name).
+        if not files:
+            return None
+        if hasattr(files, 'getlist'):
+            items = [f for f in files.getlist(name) if f]
+            return items[0] if items else None
+        val = files.get(name)
+        if isinstance(val, (list, tuple)):
+            return val[0] if val else None
+        return val
+
+
 class PostForm(forms.ModelForm):
     name = forms.CharField(
         max_length=75,
@@ -159,7 +177,7 @@ class PostForm(forms.ModelForm):
         required=False,
         widget=forms.Textarea(attrs={'rows': 4, 'cols': 48})
     )
-    file = forms.FileField(required=False)
+    file = forms.FileField(required=False, widget=_MultiAwareFileInput())
     password = forms.CharField(
         max_length=32,
         required=False,
@@ -202,6 +220,7 @@ class PostForm(forms.ModelForm):
             self.require_captcha = board.is_captcha_required(is_thread=is_thread)
             self.max_file_size = board.effective_max_file_size
             self.max_file_size_display = board.effective_max_file_size_display
+            self.max_files = board.effective_max_files
             self.allowed_extensions = set(board.effective_allowed_extensions)
             self.allow_files = board.effective_allow_files
             self.is_kareha = board.is_kareha
@@ -211,10 +230,13 @@ class PostForm(forms.ModelForm):
             self.max_body_length = board.effective_max_body_length
             self.forced_anonymity = board.forced_anonymity
             self.fields['name'].widget.attrs['placeholder'] = board.effective_default_anonymous_name
+            if self.max_files > 1:
+                self.fields['file'].widget.attrs['multiple'] = 'multiple'
         else:
             self.require_captcha = is_captcha_required(is_thread=is_thread)
             self.max_file_size = MAX_FILE_SIZE
             self.max_file_size_display = f"{MAX_FILE_SIZE // (1024 * 1024)} MB"
+            self.max_files = 1
             self.allowed_extensions = {e.lower() for e in ALLOWED_EXTENSIONS}
             self.allow_files = True
             self.is_kareha = False
@@ -223,6 +245,8 @@ class PostForm(forms.ModelForm):
             self.allow_empty_comment_with_file = ALLOW_EMPTY_COMMENT_WITH_FILE
             self.max_body_length = MAX_BODY_LENGTH
             self.forced_anonymity = False
+
+        self.extra_files = []
 
         self.fields['content'].max_length = self.max_body_length
         self.fields['content'].widget.attrs['maxlength'] = str(self.max_body_length)
@@ -260,16 +284,12 @@ class PostForm(forms.ModelForm):
             raise forms.ValidationError("Spam detected.")
         return url
 
-    def clean_file(self):
-        f = self.cleaned_data.get('file')
-        if not f:
-            return f
-
+    def _validate_single_file(self, f):
         if not self.allow_files:
             raise forms.ValidationError("File uploads are disabled on this board.")
 
         if f.size > self.max_file_size:
-            raise forms.ValidationError(f"File exceeds maximum allowed size of {self.max_file_size_display}.")
+            raise forms.ValidationError(f"File '{f.name}' exceeds maximum allowed size of {self.max_file_size_display}.")
 
         ext = os.path.splitext(f.name)[1].lower()
         if ext not in self.allowed_extensions:
@@ -298,6 +318,30 @@ class PostForm(forms.ModelForm):
             _validate_non_image_magic(f, ext)
 
         return f
+
+    def clean_file(self):
+        key = self.add_prefix('file')
+        if self.files:
+            if hasattr(self.files, 'getlist'):
+                uploaded_list = [f for f in self.files.getlist(key) if f]
+            else:
+                val = self.files.get(key)
+                uploaded_list = [f for f in val if f] if isinstance(val, (list, tuple)) else ([val] if val else [])
+        else:
+            uploaded_list = []
+
+        if not uploaded_list:
+            f = self.cleaned_data.get('file')
+            if not f:
+                return f
+            uploaded_list = [f]
+
+        if len(uploaded_list) > self.max_files:
+            raise forms.ValidationError(f"You can attach at most {self.max_files} file(s) per post on this board.")
+
+        validated = [self._validate_single_file(item) for item in uploaded_list]
+        self.extra_files = validated[1:]
+        return validated[0]
 
     def clean(self):
         cleaned_data = super().clean()

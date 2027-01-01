@@ -1,5 +1,5 @@
 from django.core.cache import cache
-from .conf import SITE_TITLE
+from .conf import ENABLE_OVERBOARD, ENABLE_RSS_FEEDS, SITE_TITLE
 from .models import Board, HomepageConfig
 
 
@@ -44,4 +44,6 @@ def board_nav(request):
         'hp_use_catalog': request.COOKIES.get('pyuchan_hp_catalog') == '1',
         'hp_ws_only': request.COOKIES.get('pyuchan_hp_ws') == '1',
         'frames_show_dirs': request.COOKIES.get('pyuchan_frames_dirs') == '1',
+        'enable_overboard': bool(ENABLE_OVERBOARD),
+        'enable_rss_feeds': bool(ENABLE_RSS_FEEDS),
     }

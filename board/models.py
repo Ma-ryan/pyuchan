@@ -24,7 +24,9 @@ from .conf import (
     FILE_ICON_MAP,
     MAX_BODY_LENGTH,
     MAX_FILE_SIZE,
+    MAX_FILES_PER_POST,
     MAX_THREAD_POSTS,
+    MAX_THREADS_PER_HOUR,
     PLAYABLE_AUDIO_EXTENSIONS,
     REPLY_COOLDOWN_SECONDS,
     STRIP_IMAGE_METADATA,
@@ -40,6 +42,11 @@ class AuditLog(models.Model):
         ('delete_file', 'Delete File Only'),
         ('toggle_sticky', 'Toggle Sticky'),
         ('toggle_lock', 'Toggle Lock'),
+        ('toggle_bumplock', 'Toggle Bumplock'),
+        ('toggle_cycle', 'Toggle Cyclical'),
+        ('toggle_spoiler', 'Toggle Spoiler'),
+        ('purge_poster', 'Purge Posts by Poster Hash'),
+        ('poster_note', 'Manage Poster Note'),
         ('ban_user', 'Issue Ban'),
         ('remove_ban', 'Remove Ban'),
         ('move_thread', 'Move Thread'),
@@ -272,6 +279,10 @@ class Board(models.Model):
         default=False,
         help_text="Hide the Name field and ignore submitted names/tripcodes on this board (staff capcodes still work).",
     )
+    enable_poster_ids = models.BooleanField(
+        default=False,
+        help_text="Display thread-scoped colored Poster IDs derived from each poster's hashed IP.",
+    )
     require_file_on_op = models.BooleanField(
         default=True,
         help_text="Require a file upload when starting a new thread (uncheck to allow text-only OPs).",
@@ -318,6 +329,21 @@ class Board(models.Model):
         blank=True,
         default=None,
         help_text="Per-board max upload size in MB (capped at global MAX_FILE_SIZE; blank inherits global).",
+    )
+    max_files = models.PositiveSmallIntegerField(
+        default=1,
+        help_text="Maximum number of files allowed per post on this board (capped at global MAX_FILES_PER_POST).",
+    )
+    DUPLICATE_FILE_CHOICES = [
+        ('none', 'Allow duplicate files'),
+        ('thread', 'Reject duplicate files within the same thread'),
+        ('board', 'Reject duplicate files anywhere on this board'),
+    ]
+    reject_duplicate_files = models.CharField(
+        max_length=10,
+        choices=DUPLICATE_FILE_CHOICES,
+        default='none',
+        help_text="Optionally reject uploading a file whose SHA-256 hash already exists in the thread or board.",
     )
     max_body_length = models.PositiveIntegerField(
         null=True,
@@ -371,6 +397,12 @@ class Board(models.Model):
         blank=True,
         default=None,
         help_text="Seconds between replies per IP on this board (blank inherits global).",
+    )
+    max_threads_per_hour = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        default=None,
+        help_text="Maximum new threads created per hour on this board (0 = unlimited; blank inherits global MAX_THREADS_PER_HOUR).",
     )
     captcha_on_thread = models.BooleanField(
         null=True,
@@ -428,6 +460,19 @@ class Board(models.Model):
         if self.allow_empty_comment_with_file is not None:
             return bool(self.allow_empty_comment_with_file)
         return bool(ALLOW_EMPTY_COMMENT_WITH_FILE)
+
+    @property
+    def effective_max_files(self) -> int:
+        if not self.effective_allow_files:
+            return 0
+        global_cap = max(1, int(MAX_FILES_PER_POST or 1))
+        return max(1, min(int(self.max_files or 1), global_cap))
+
+    @property
+    def effective_max_threads_per_hour(self) -> int:
+        if self.max_threads_per_hour is not None:
+            return int(self.max_threads_per_hour)
+        return int(MAX_THREADS_PER_HOUR)
 
     @property
     def effective_strip_metadata(self) -> bool:
@@ -569,6 +614,8 @@ class Thread(models.Model):
     board = models.ForeignKey(Board, on_delete=models.CASCADE, related_name='threads')
     is_sticky = models.BooleanField(default=False, db_index=True)
     is_locked = models.BooleanField(default=False)
+    is_bumplocked = models.BooleanField(default=False, help_text="Prevent replies from bumping this thread.")
+    is_cyclical = models.BooleanField(default=False, help_text="Prune oldest replies once the bump/cycle limit is reached instead of stopping bumps.")
     is_archived = models.BooleanField(default=False, db_index=True)
     archived_at = models.DateTimeField(null=True, blank=True, db_index=True)
     post_count = models.PositiveIntegerField(default=0)
@@ -695,6 +742,15 @@ class Post(models.Model):
         return not (self.is_image or self.is_video)
 
     @property
+    def active_attachments(self) -> list:
+        """Returns non-deleted PostAttachment items with media, using prefetch cache when present."""
+        return [att for att in self.attachments.all() if att.image and not att.is_file_deleted]
+
+    @property
+    def has_any_media(self) -> bool:
+        return bool(self.image) or bool(self.active_attachments)
+
+    @property
     def thumbnail_url(self) -> str:
         if self.is_spoiler:
             return static('board/img/spoiler.png')
@@ -714,6 +770,112 @@ class Post(models.Model):
             return self.image.url
 
         return ""
+
+
+class PostAttachment(models.Model):
+    """Additional file attachments (#2..#4) on multi-file boards."""
+    post = models.ForeignKey(Post, on_delete=models.CASCADE, related_name='attachments')
+    order = models.PositiveSmallIntegerField(default=1)
+    image = models.FileField(upload_to='src/', blank=True, null=True)
+    thumbnail = models.FileField(upload_to='thumb/', blank=True, null=True)
+    file_name = models.CharField(max_length=255, blank=True)
+    file_hash = models.CharField(max_length=64, blank=True, db_index=True)
+    file_size = models.PositiveIntegerField(default=0)
+    image_width = models.PositiveIntegerField(null=True, blank=True)
+    image_height = models.PositiveIntegerField(null=True, blank=True)
+    media_duration = models.FloatField(null=True, blank=True)
+    image_metadata = models.JSONField(null=True, blank=True, default=None)
+    is_spoiler = models.BooleanField(default=False)
+    is_file_deleted = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['order', 'id']
+        indexes = [
+            models.Index(fields=['post', 'order']),
+        ]
+
+    @property
+    def file_ext(self) -> str:
+        if not self.image:
+            return ""
+        return os.path.splitext(self.image.name)[1].lower()
+
+    @property
+    def is_image(self) -> bool:
+        return self.file_ext in ALLOWED_IMAGE_EXTENSIONS
+
+    @property
+    def is_video(self) -> bool:
+        return self.file_ext in ALLOWED_VIDEO_EXTENSIONS
+
+    @property
+    def is_playable_audio(self) -> bool:
+        return self.file_ext in PLAYABLE_AUDIO_EXTENSIONS
+
+    @property
+    def formatted_duration(self) -> str:
+        if not self.media_duration or self.media_duration <= 0:
+            return ""
+        total_sec = int(round(self.media_duration))
+        hours, rem = divmod(total_sec, 3600)
+        mins, secs = divmod(rem, 60)
+        if hours > 0:
+            return f"{hours}:{mins:02d}:{secs:02d}"
+        return f"{mins}:{secs:02d}"
+
+    @property
+    def is_non_image(self) -> bool:
+        if not self.image:
+            return False
+        return not (self.is_image or self.is_video)
+
+    @property
+    def thumbnail_url(self) -> str:
+        if self.is_spoiler:
+            return static('board/img/spoiler.png')
+        if self.is_non_image:
+            icon_file = FILE_ICON_MAP.get(self.file_ext, 'generic.png')
+            return static(f'board/icons/{icon_file}')
+        if self.thumbnail:
+            return self.thumbnail.url
+        if self.is_video:
+            return static('board/img/processing.png')
+        if self.image:
+            return self.image.url
+        return ""
+
+    def __str__(self):
+        return f"Attachment #{self.order} on Post {self.post_id} ({self.file_name})"
+
+
+class PosterNote(models.Model):
+    """Persistent staff notes attached to a privacy-preserving ip_hash dossier."""
+    ip_hash = models.CharField(max_length=64, db_index=True)
+    board = models.ForeignKey(
+        Board,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name='poster_notes',
+        help_text="Optional board context (leave blank for a global note).",
+    )
+    staff_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    note = models.TextField(max_length=1000)
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['ip_hash', 'created_at']),
+        ]
+
+    def __str__(self):
+        return f"Note on {self.ip_hash[:12]}... ({self.created_at.strftime('%Y-%m-%d')})"
 
 
 class Ban(models.Model):

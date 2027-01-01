@@ -119,6 +119,15 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (typeof window.pyuchanApplyHiding === 'function') {
                     window.pyuchanApplyHiding(threadReplies);
                 }
+                if (typeof window.pyuchanApplyOwnPosts === 'function') {
+                    window.pyuchanApplyOwnPosts(threadReplies);
+                }
+                if (typeof window.pyuchanApplyPosterHighlight === 'function') {
+                    window.pyuchanApplyPosterHighlight(threadReplies);
+                }
+                if (typeof window.pyuchanApplyFilters === 'function') {
+                    window.pyuchanApplyFilters(threadReplies);
+                }
 
                 if (appended > 0 && document.hidden) {
                     unreadCount += appended;
@@ -131,6 +140,24 @@ document.addEventListener('DOMContentLoaded', () => {
                         icon: '/static/board/img/spoiler.png'
                     });
                 }
+            }
+
+            // Live-update thread stats bar
+            if (typeof data.reply_count === 'number') {
+                const elR = document.getElementById('stat-replies');
+                if (elR) elR.textContent = String(data.reply_count);
+            }
+            if (typeof data.image_count === 'number') {
+                const elI = document.getElementById('stat-images');
+                if (elI) elI.textContent = String(data.image_count);
+            }
+            if (typeof data.unique_posters === 'number') {
+                const elP = document.getElementById('stat-posters');
+                if (elP) elP.textContent = String(data.unique_posters);
+            }
+            if (typeof data.thread_page === 'number') {
+                const elPg = document.getElementById('stat-page');
+                if (elPg) elPg.textContent = data.thread_page > 0 ? String(data.thread_page) : 'Archived';
             }
 
             if (data.is_archived) {

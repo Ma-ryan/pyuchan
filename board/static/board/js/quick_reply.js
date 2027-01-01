@@ -19,6 +19,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const postBox = document.getElementById('post-box');
         const forcedAnon = postBox ? postBox.getAttribute('data-forced-anon') === '1' : false;
         const allowFiles = postBox ? postBox.getAttribute('data-allow-files') !== '0' : true;
+        const maxFiles = parseInt((postBox && postBox.getAttribute('data-max-files')) || '1', 10) || 1;
+        const boardUri = (postBox && postBox.getAttribute('data-board-uri')) || '';
         const allowSpoilers = postBox ? postBox.getAttribute('data-allow-spoilers') !== '0' : true;
         const anonName = (postBox && postBox.getAttribute('data-anon-name')) || 'Name';
         const maxBody = parseInt((postBox && postBox.getAttribute('data-max-body')) || '', 10);
@@ -48,7 +50,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     ${allowFiles ? `
                     <div class="qr-file-row">
-                        <input type="file" name="file">
+                        <input type="file" name="file"${maxFiles > 1 ? ' multiple' : ''}>
                         ${allowSpoilers ? `<label style="font-size: 8pt; margin-left: 2px; user-select: none;">
                             <input type="checkbox" name="spoiler"> Spoiler
                         </label>` : ''}
@@ -135,11 +137,19 @@ document.addEventListener('DOMContentLoaded', () => {
                 applyCaptchaFromPayload(data);
 
                 if (resp.ok && data.ok) {
+                    if (typeof window.pyuchanRegisterOwnPost === 'function' && data.post_num) {
+                        window.pyuchanRegisterOwnPost(boardUri, data.post_num);
+                    }
                     qrForm.querySelector('textarea[name="content"]').value = '';
                     const subj = qrForm.querySelector('input[name="subject"]');
                     if (subj) subj.value = '';
                     const fileInput = qrForm.querySelector('input[type="file"]');
-                    if (fileInput) fileInput.value = '';
+                    if (fileInput) {
+                        fileInput.value = '';
+                        if (typeof window.pyuchanResetFilePreview === 'function') {
+                            window.pyuchanResetFilePreview(fileInput);
+                        }
+                    }
                     const spoilerCb = qrForm.querySelector('input[name="spoiler"]');
                     if (spoilerCb) spoilerCb.checked = false;
 
@@ -221,6 +231,10 @@ document.addEventListener('DOMContentLoaded', () => {
         });
 
         document.body.appendChild(box);
+        const qrFileInp = box.querySelector('input[type="file"][name="file"]');
+        if (qrFileInp && typeof window.pyuchanEnhanceFileInput === 'function') {
+            window.pyuchanEnhanceFileInput(qrFileInp, maxFiles);
+        }
         qrBox = box;
         return qrBox;
     }

@@ -1,0 +1,97 @@
+{% load board_tags %}
+{% with extra_atts=post.active_attachments %}
+{% if post.image or extra_atts %}
+{% if extra_atts %}
+{% with att_count=extra_atts|length %}
+<div class="multi-media-grid" data-cols="{% if post.image %}{% if att_count == 1 %}2{% elif att_count == 2 %}3{% elif att_count == 3 %}4{% else %}5{% endif %}{% else %}{% if att_count <= 1 %}1{% elif att_count == 2 %}2{% elif att_count == 3 %}3{% elif att_count == 4 %}4{% else %}5{% endif %}{% endif %}">
+{% endwith %}
+{% endif %}
+
+{% if post.image %}
+<div class="{% if extra_atts %}multi-media-item{% endif %}">
+    <div class="file-info">
+        {% if extra_atts %}
+            <div class="file-name-row">
+                <a href="{{ post.image.url }}" target="_blank" class="file-name-link" title="{{ post.file_name }}">{{ post.file_name|trim_filename:22 }}</a>
+                <a href="{{ post.image.url }}" download="{{ post.file_name }}" class="file-dl-link" title="Download as {{ post.file_name }}">[&darr;]</a>
+            </div>
+            <span class="file-meta-sub">({{ post.file_size|filesizeformat }}{% if post.image_width and post.image_height %}, {{ post.image_width }}x{{ post.image_height }}{% endif %}{% if post.formatted_duration %}, {{ post.formatted_duration }}{% endif %}){% if post.is_spoiler %} <strong style="color: #af0a0f;">[Spoiler]</strong>{% endif %}</span>
+        {% else %}
+            File: <a href="{{ post.image.url }}" target="_blank" class="file-name-link" title="{{ post.file_name }}">{{ post.file_name|trim_filename:40 }}</a>
+            <a href="{{ post.image.url }}" download="{{ post.file_name }}" class="file-dl-link" title="Download as {{ post.file_name }}">[&darr;]</a>
+            ({{ post.file_size|filesizeformat }}{% if post.image_width and post.image_height %}, {{ post.image_width }}x{{ post.image_height }}{% endif %}{% if post.formatted_duration %}, {{ post.formatted_duration }}{% endif %})
+            {% if post.is_spoiler %}
+                <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
+            {% endif %}
+        {% endif %}
+    </div>
+    {% include 'board/metadata_viewer_partial.html' with post=post board=board %}
+    <div class="{% if is_op %}op-media{% else %}reply-media{% endif %}">
+        {% if post.is_video %}
+            <details class="inline-media">
+                <summary>
+                    <img src="{{ post.thumbnail_url }}" alt="No. {{ post.post_num }}">
+                </summary>
+                <div>
+                    <span class="close-video-btn js-only">[Close Video]</span>
+                    <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                    <video controls loop class="inline-video">
+                        <source src="{{ post.image.url }}">
+                    </video>
+                </div>
+            </details>
+        {% else %}
+            <a href="{{ post.image.url }}" target="_blank">
+                <img src="{{ post.thumbnail_url }}" alt="No. {{ post.post_num }}" {% if post.is_non_image %}class="file-icon"{% endif %}>
+            </a>
+        {% endif %}
+    </div>
+    {% if post.is_playable_audio %}
+        <audio controls preload="none" class="inline-audio" src="{{ post.image.url }}"></audio>
+    {% endif %}
+</div>
+{% endif %}
+
+{% for att in extra_atts %}
+    <div class="multi-media-item">
+        <div class="file-info">
+            <div class="file-name-row">
+                <a href="{{ att.image.url }}" target="_blank" class="file-name-link" title="{{ att.file_name }}">{{ att.file_name|trim_filename:22 }}</a>
+                <a href="{{ att.image.url }}" download="{{ att.file_name }}" class="file-dl-link" title="Download as {{ att.file_name }}">[&darr;]</a>
+            </div>
+            <span class="file-meta-sub">({{ att.file_size|filesizeformat }}{% if att.image_width and att.image_height %}, {{ att.image_width }}x{{ att.image_height }}{% endif %}{% if att.formatted_duration %}, {{ att.formatted_duration }}{% endif %}){% if att.is_spoiler %} <strong style="color: #af0a0f;">[Spoiler]</strong>{% endif %}</span>
+        </div>
+        {% include 'board/metadata_viewer_partial.html' with post=att board=board %}
+        <div class="{% if is_op %}op-media{% else %}reply-media{% endif %}">
+            {% if att.is_video %}
+                <details class="inline-media">
+                    <summary>
+                        <img src="{{ att.thumbnail_url }}" alt="No. {{ post.post_num }}">
+                    </summary>
+                    <div>
+                        <span class="close-video-btn js-only">[Close Video]</span>
+                        <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
+                        <video controls loop class="inline-video">
+                            <source src="{{ att.image.url }}">
+                        </video>
+                    </div>
+                </details>
+            {% else %}
+                <a href="{{ att.image.url }}" target="_blank">
+                    <img src="{{ att.thumbnail_url }}" alt="No. {{ post.post_num }}" {% if att.is_non_image %}class="file-icon"{% endif %}>
+                </a>
+            {% endif %}
+        </div>
+        {% if att.is_playable_audio %}
+            <audio controls preload="none" class="inline-audio" src="{{ att.image.url }}"></audio>
+        {% endif %}
+    </div>
+{% endfor %}
+
+{% if extra_atts %}</div>{% endif %}
+{% elif post.is_file_deleted %}
+<div class="file-info">
+    <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>
+</div>
+{% endif %}
+{% endwith %}

@@ -1,6 +1,6 @@
 {% load static board_tags %}
-<div class="reply-container" id="p{{ item.post.post_num }}">
-    <div class="reply k-reply">
+<div class="reply-container" id="p{{ item.post.post_num }}" data-post-num="{{ item.post.post_num }}"{% if item.poster_id %} data-poster-id="{{ item.poster_id.id }}"{% endif %}>
+    <div class="reply k-reply{% if item.is_own %} own-post{% endif %}{% if item.is_highlighted_poster %} poster-highlighted{% endif %}">
         <h3 class="k-reply-head">
             <span class="k-replynum">
                 {% if is_index %}
@@ -20,14 +20,26 @@
             {% endif %}
             {% if item.post.tripcode %}<span class="post-tripcode">{{ item.post.tripcode }}</span>{% endif %}
             {% if item.post.safe_email_href %}</a>{% endif %}
+            {% if item.is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+            {% if item.poster_id %}
+                <a href="{% if is_index %}{% url 'board:thread' board.uri item.post.thread_id %}?highlight_id={{ item.poster_id.id }}{% elif highlight_id == item.poster_id.id %}{% url 'board:thread' board.uri item.post.thread_id %}{% else %}?highlight_id={{ item.poster_id.id }}{% endif %}"
+                   class="poster-id-badge"
+                   data-poster-id="{{ item.poster_id.id }}"
+                   style="background: {{ item.poster_id.bg }}; color: {{ item.poster_id.fg }};">ID: {{ item.poster_id.id }}</a>
+            {% endif %}
             {% if item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
             : {{ item.post.created_at|post_date }}
             <a href="{% if is_index %}{% url 'board:thread' board.uri item.post.thread_id %}#p{{ item.post.post_num }}{% else %}#p{{ item.post.post_num }}{% endif %}" class="k-post-no post-quote-trigger" data-num="{{ item.post.post_num }}" title="Quote No. {{ item.post.post_num }}">No. {{ item.post.post_num }}</a>
             {% if item.post.image %}
-                <span class="k-filesize">
-                    (<a href="{{ item.post.image.url }}" target="_blank">{{ item.post.file_name }}</a>,
-                    <em>{{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %}{% if item.post.formatted_duration %}, {{ item.post.formatted_duration }}{% endif %}</em>{% if item.post.is_spoiler %} <strong class="k-spoiler-tag">[Spoiler]</strong>{% endif %})
-                </span>
+                {% if item.post.active_attachments %}
+                    <span class="k-filesize">({{ item.post.active_attachments|length|add:1 }} files)</span>
+                {% else %}
+                    <span class="k-filesize">
+                        (<a href="{{ item.post.image.url }}" target="_blank" title="{{ item.post.file_name }}">{{ item.post.file_name|trim_filename:40 }}</a>
+                        <a href="{{ item.post.image.url }}" download="{{ item.post.file_name }}" class="file-dl-link" title="Download as {{ item.post.file_name }}">[&darr;]</a>,
+                        <em>{{ item.post.file_size|filesizeformat }}{% if item.post.image_width and item.post.image_height %}, {{ item.post.image_width }}x{{ item.post.image_height }}{% endif %}{% if item.post.formatted_duration %}, {{ item.post.formatted_duration }}{% endif %}</em>{% if item.post.is_spoiler %} <strong class="k-spoiler-tag">[Spoiler]</strong>{% endif %})
+                    </span>
+                {% endif %}
             {% elif item.post.is_file_deleted %}
                 <span class="k-filesize"><strong class="k-spoiler-tag">[File Deleted]</strong></span>
             {% endif %}
@@ -50,10 +62,7 @@
 
             <span class="k-deletebutton">
                 [<a href="{% url 'board:post_actions' board.uri item.post.id %}" onclick="openKarehaDelModal({{ item.post.id }}, {{ item.post.post_num }}, {% if item.post.image %}true{% else %}false{% endif %}); return false;">Del</a>]
-                {% if is_staff and can_mod_board %}
-                    {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#ban" onclick="openBanModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Ban</a>]{% endif %}
-                    {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.post.id %}#warn" onclick="openNoticeModal('{{ item.post.id }}', '{{ item.post.post_num }}'); return false;">Warn</a>]{% endif %}
-                {% endif %}
+                {% include 'board/mod_post_controls_partial.html' with post=item.post board=board can_mod_board=can_mod_board %}
             </span>
         </h3>
         {% include 'board/kareha_media_partial.html' with post=item.post is_op=False %}

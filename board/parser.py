@@ -78,6 +78,7 @@ def parse_post_content(
     local_map: dict[int, int] | None = None,
     cross_map: dict[tuple[str, int], int] | None = None,
     valid_boards: set[str] | None = None,
+    own_post_nums: set[int] | None = None,
 ) -> str:
     """
     Parses user post content into safe HTML.
@@ -205,10 +206,12 @@ def parse_post_content(
 
         if thread_id:
             is_op = (op_post_num is not None and post_num == op_post_num)
-            suffix = " (OP)" if is_op else ""
+            is_you = bool(own_post_nums and post_num in own_post_nums)
+            suffix = (" (OP)" if is_op else "") + (" (You)" if is_you else "")
+            extra_cls = " quotelink-you" if is_you else ""
             idx = len(link_placeholders)
             link_placeholders.append(
-                f'<a class="quotelink" href="/{board_uri}/res/{thread_id}/#p{post_num}">&gt;&gt;{post_num}{suffix}</a>'
+                f'<a class="quotelink{extra_cls}" data-quote-num="{post_num}" href="/{board_uri}/res/{thread_id}/#p{post_num}">&gt;&gt;{post_num}{suffix}</a>'
             )
             return f"@@PYUCHAN_LINK_{nonce}_{idx}@@"
 

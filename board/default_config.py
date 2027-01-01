@@ -5,8 +5,8 @@
 # Dedicated secret salts (optional overrides; default to settings.SECRET_KEY
 # with HMAC domain separation if left empty). Setting independent values lets
 # you rotate DJANGO_SECRET_KEY without invalidating IP bans or secure tripcodes.
-IP_HASH_SECRET = ""
-TRIPCODE_SECRET = ""
+IP_HASH_SECRET = ""   # HMAC secret for IP/subnet hashes and thread Poster IDs
+TRIPCODE_SECRET = ""  # HMAC secret for secure tripcodes (##secret)
 
 # Reverse proxy IP extraction
 # Add trusted proxy IP addresses or CIDRs (e.g. ['127.0.0.1', '::1']), or
@@ -22,35 +22,44 @@ CLIENT_IP_HEADER = ""
 DB_ENGINE = 'sqlite'
 
 # Database Connection Details (used if DB_ENGINE != 'sqlite')
-DB_NAME = 'pyuchan'
-DB_USER = 'pyuchan_user'
-DB_PASSWORD = ''
-DB_HOST = '127.0.0.1'
-DB_PORT = '5432'  # 5432 for Postgres, 3306 for MySQL
+DB_NAME = 'pyuchan'          # Database name (or schema)
+DB_USER = 'pyuchan_user'     # Database login username
+DB_PASSWORD = ''             # Database login password
+DB_HOST = '127.0.0.1'        # Database server host or Unix socket path
+DB_PORT = '5432'             # Database port (5432 for Postgres, 3306 for MySQL)
 
 # Media processing
-CONVERT_THUMBS_TO_WEBP = True
-MAX_THUMB_SIZE = (250, 250)
-JPEG_QUALITY = 95
-WEBP_QUALITY = 90
-THUMB_WEBP_QUALITY = 80
-STRIP_IMAGE_METADATA = True
+CONVERT_THUMBS_TO_WEBP = True  # Save generated thumbnails as WebP (False = JPEG)
+MAX_THUMB_SIZE = (250, 250)    # Maximum thumbnail dimensions (width, height) in pixels
+JPEG_QUALITY = 95              # Quality (1-100) when saving re-encoded JPEG derivatives
+WEBP_QUALITY = 90              # Quality (1-100) when saving re-encoded WebP derivatives
+THUMB_WEBP_QUALITY = 80        # Quality (1-100) for WebP thumbnails
+STRIP_IMAGE_METADATA = True    # Global default: losslessly strip EXIF/XMP/comment metadata (per-board override in /admin/)
 
 # Site & Board defaults
-SITE_TITLE = "pyuchan"
-THREADS_PER_PAGE = 15
-ARCHIVE_THREADS_PER_PAGE = 50
-SEARCH_RESULTS_PER_PAGE = 25
-MAX_BODY_LENGTH = 8000
-ALLOW_EMPTY_COMMENT_WITH_FILE = True
-DEFAULT_ANONYMOUS_NAME = "Anonymous"
+SITE_TITLE = "pyuchan"                # Fallback site title used in browser tabs (overridden by HomepageConfig in /admin/)
+THREADS_PER_PAGE = 15                 # Default active threads per board index page (and Overboard page)
+ARCHIVE_THREADS_PER_PAGE = 50         # Archived threads shown per page on /<uri>/archive/
+SEARCH_RESULTS_PER_PAGE = 25          # Matching posts shown per page on /<uri>/search/
+MAX_BODY_LENGTH = 8000                # Default maximum characters per post body (per-board override in /admin/)
+MAX_BODY_LINES = 100                  # Maximum line breaks per post (0 = unlimited)
+MAX_LINKS_PER_POST = 20               # Maximum http(s):// URLs allowed per post (0 = unlimited)
+MAX_CITES_PER_POST = 45               # Maximum >>N / >>>/board/N post citations allowed per post (0 = unlimited)
+MAX_COMBINING_CHARS = 3               # Max consecutive Unicode combining marks per character to stop Zalgo spam (0 = disable)
+MAX_THREADS_PER_HOUR = 0              # Global cap on new threads per hour per board (0 = unlimited; per-board override in /admin/)
+ANTI_BUMP_FLOOD = True                # Roll back thread.last_bumped to the latest remaining bumping post when a reply is deleted
+ENABLE_OVERBOARD = True               # Enable the site-wide public /overboard/ aggregate view
+ENABLE_RSS_FEEDS = True               # Enable RSS 2.0 XML feeds at /rss.xml and /<uri>/rss.xml
+POSTER_ID_LENGTH = 8                  # Character length (4-12) of thread-scoped Poster IDs when enabled on a board
+ALLOW_EMPTY_COMMENT_WITH_FILE = True  # Global default: allow posts with a file and no comment text (per-board override in /admin/)
+DEFAULT_ANONYMOUS_NAME = "Anonymous"  # Global default poster name when Name is left blank (per-board override in /admin/)
 # Optional override path for a custom static index.html when HomepageConfig.homepage_mode
 # is set to 'custom_index'. Empty defaults to <project_root>/index.html.
 CUSTOM_HOMEPAGE_PATH = ""
 
 # Moderation
-DEFAULT_BAN_DURATION_DAYS = 3
-MAX_BAN_DURATION_DAYS = 3650  # 10 years upper bound for timed bans
+DEFAULT_BAN_DURATION_DAYS = 3   # Default pre-filled ban length in days
+MAX_BAN_DURATION_DAYS = 3650    # Upper bound for timed bans (10 years)
 
 # Permitted image and video formats
 ALLOWED_IMAGE_EXTENSIONS = [
@@ -126,31 +135,34 @@ FILE_ICON_MAP = {
     '.swf': 'flash.png',
 }
 
-# File size limits (in bytes)
-MAX_FILE_SIZE = 20 * 1024 * 1024  # 20 MB
+# File size & multi-file limits
+# Numbers <= 10240 are treated as MiB (e.g. 20 = 20 MiB, 110 = 110 MiB);
+# larger numbers are treated as raw bytes (e.g. 20 * 1024 * 1024 or 512 * 1024);
+# strings with units are also accepted (e.g. "110MB", "110 MiB", "512KB", "1GB").
+MAX_FILE_SIZE = 20
+MAX_FILES_PER_POST = 10  # Global ceiling for per-board max_files in /admin/ (boards default to 1 file per post)
 
-# Video thumbnailing
-FFMPEG_PATH = "ffmpeg"
-FFPROBE_PATH = "ffprobe"
+# Video thumbnailing & probing binaries
+FFMPEG_PATH = "ffmpeg"    # Path or executable name for ffmpeg
+FFPROBE_PATH = "ffprobe"  # Path or executable name for ffprobe
 
-# Cooldown periods in seconds
-THREAD_COOLDOWN_SECONDS = 60
-REPLY_COOLDOWN_SECONDS = 12
+# Cooldown periods in seconds (per IP across boards; per-board overrides in /admin/)
+THREAD_COOLDOWN_SECONDS = 60  # Minimum wait between creating new threads
+REPLY_COOLDOWN_SECONDS = 12   # Minimum wait between posting replies
 
-# Window to detect duplicate comments/files (in seconds)
+# Window to detect identical duplicate comments or files from the same IP (in seconds)
 DUPLICATE_CHECK_WINDOW_SECONDS = 300
 
-# Hard cap on the number of posts in a single thread (prevents megathreads
-# from exhausting memory/CPU when rendered or polled by the updater).
-MAX_THREAD_POSTS = 1000
-MAX_CROSS_MENTIONS_PER_POST = 50
-MAX_THREAD_UPDATES_BATCH = 200
+# Thread & query safety caps (prevents megathreads or mass-citation abuse)
+MAX_THREAD_POSTS = 1000         # Hard cap on posts per thread before replies close (per-board override in /admin/)
+MAX_CROSS_MENTIONS_PER_POST = 50  # Maximum cross-board >>>/board/N backlinks recorded per post
+MAX_THREAD_UPDATES_BATCH = 200  # Maximum new replies returned per live updater poll
 
 # Per-IP report rate limiting (in addition to the per-post 1h dedupe)
-REPORTS_PER_WINDOW = 10
-REPORT_WINDOW_SECONDS = 600
+REPORTS_PER_WINDOW = 10         # Max reports accepted per IP within REPORT_WINDOW_SECONDS
+REPORT_WINDOW_SECONDS = 600     # Rolling window length in seconds (10 minutes)
 
-# Per-IP CAPTCHA generation rate limit (requests per 60 seconds)
+# Per-IP CAPTCHA generation rate limit (requests per 60 seconds; 0 = unlimited)
 CAPTCHA_RATE_LIMIT_PER_MINUTE = 60
 
 # Django template date format string
@@ -187,12 +199,12 @@ DNSBL_ZONES = [
 ]
 
 # Tor Exit Node Blocking
-ENABLE_TOR_BLOCKING = True
+ENABLE_TOR_BLOCKING = True  # Reject posts originating from known Tor exit nodes
 # Official Tor Project DNSEL zone: <rev_client_ip>.<port>.<rev_server_ip>.ip-port.exitlist.torproject.org
 # Set TOR_DNSEL_SERVER_IP to your server's public IPv4 address to enable live
 # DNSEL lookups. When empty, Tor blocking uses the bulk list cached by
 # `manage.py sync_tor_exits`.
-TOR_DNSEL_ZONE = "ip-port.exitlist.torproject.org"
-TOR_DNSEL_SERVER_IP = ""
-TOR_DNSEL_SERVER_PORT = 80
-DNSBL_CACHE_TTL_SECONDS = 300
+TOR_DNSEL_ZONE = "ip-port.exitlist.torproject.org"  # DNSEL zone hostname for live Tor checks
+TOR_DNSEL_SERVER_IP = ""                            # Public IPv4 of this server for live DNSEL (empty = bulk list only)
+TOR_DNSEL_SERVER_PORT = 80                          # Destination port checked against Tor exit policies
+DNSBL_CACHE_TTL_SECONDS = 300                       # Seconds to cache positive/negative DNSBL & Tor lookups

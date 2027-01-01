@@ -17,6 +17,15 @@ urlpatterns = [
     path('<slug:uri>/res/<int:thread_id>.json', api.api_thread, name='api_thread'),
     path('<slug:uri>/archive.json', api.api_archive, name='api_archive'),
 
+    # Overboard & RSS feeds
+    path('overboard/', views.overboard, name='overboard'),
+    path('overboard/<int:page>/', views.overboard, name='overboard_paginated'),
+    path('rss.xml', views.site_rss_feed, name='site_rss'),
+
+    # Staff poster dossier (keyed by privacy-preserving ip_hash)
+    path('mod/poster/<str:ip_hash>/', views.mod_poster_dossier, name='mod_poster_dossier'),
+    path('mod/poster/<str:ip_hash>/note/delete/<int:note_id>/', views.mod_delete_poster_note, name='mod_delete_poster_note'),
+
     # Utility endpoints
     path('prefs/', views.set_preferences, name='set_prefs'),
     path('captcha/', views.captcha_image, name='captcha_image'),
@@ -30,6 +39,7 @@ urlpatterns = [
     path('<slug:uri>/archive/', views.archive_view, name='archive'),
     path('<slug:uri>/search/', views.board_search, name='search'),
     path('<slug:uri>/rules/', views.board_rules, name='rules'),
+    path('<slug:uri>/rss.xml', views.board_rss_feed, name='board_rss'),
     path('<slug:uri>/res/<int:thread_id>/', views.thread_detail, name='thread'),
     path('<slug:uri>/res/<int:thread_id>/updates/', views.thread_updates, name='thread_updates'),
 
@@ -40,6 +50,8 @@ urlpatterns = [
 
     # Staff moderation actions
     path('<slug:uri>/mod/delete/', views.mod_delete_post, name='mod_delete'),
+    path('<slug:uri>/mod/spoiler/', views.mod_spoiler_post, name='mod_spoiler'),
+    path('<slug:uri>/mod/purge/', views.mod_purge_poster, name='mod_purge_poster'),
     path('<slug:uri>/mod/ban/', views.mod_ban_user, name='mod_ban'),
     path('<slug:uri>/mod/notice/', views.mod_notice_post, name='mod_notice'),
     path('<slug:uri>/mod/thread/<int:thread_id>/move/', views.mod_move_thread, name='mod_move_thread'),

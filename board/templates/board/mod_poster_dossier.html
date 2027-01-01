@@ -1,0 +1,179 @@
+{% extends 'board/base.html' %}
+{% load board_tags %}
+
+{% block title %}Poster Dossier {{ target_ip_hash|slice:":12" }} - {{ site_title }}{% endblock %}
+
+{% block content %}
+<div class="nav-links" style="margin: 6px 0 10px 0; font-size: 9pt;">
+    [<a href="/">Home</a>]
+    [<a href="{% url 'admin:index' %}">Django Admin</a>]
+    [<a href="{% url 'board:public_bans' %}">Bans</a>]
+</div>
+
+<div class="board-header">
+    <div class="board-title">Staff Poster Dossier</div>
+    <div style="font-size: 9pt; margin-top: 4px;">
+        Hashed ID: <code>{{ target_ip_hash }}</code>
+        &bull; Visible Posts: <strong>{{ total_post_count }}</strong>
+        &bull; Bans: <strong>{{ bans|length }}</strong>
+        &bull; Staff Notes: <strong>{{ notes|length }}</strong>
+    </div>
+</div>
+
+<div class="reply" style="display: block; max-width: 860px; margin: 12px auto; padding: 12px 14px;">
+    <!-- Staff Notes -->
+    <fieldset style="margin-bottom: 14px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Staff Notes ({{ notes|length }})</strong></legend>
+        {% if can_add_note %}
+        <form method="post" action="{% url 'board:mod_poster_dossier' target_ip_hash %}" style="margin-bottom: 10px;">
+            {% csrf_token %}
+            <div style="margin-bottom: 6px;">
+                <label>Scope:
+                    <select name="board_uri">
+                        {% if not is_scoped_mod %}<option value="">Global (all boards)</option>{% endif %}
+                        {% for b in avail_boards %}
+                            <option value="{{ b.uri }}">/{{ b.uri }}/ - {{ b.title }}</option>
+                        {% endfor %}
+                    </select>
+                </label>
+            </div>
+            <div style="margin-bottom: 6px;">
+                <textarea name="note" rows="3" cols="72" maxlength="1000" required placeholder="Record moderation context, warnings, or evasion notes for this hashed poster..."></textarea>
+            </div>
+            <button type="submit">Add Staff Note</button>
+        </form>
+        {% endif %}
+
+        {% if notes %}
+            <table style="width: 100%; border-collapse: collapse; font-size: 8.5pt;">
+                <thead>
+                    <tr style="border-bottom: 1px solid var(--hr-color, #b7c5d9); text-align: left;">
+                        <th style="padding: 4px;">Date</th>
+                        <th style="padding: 4px;">Staff</th>
+                        <th style="padding: 4px;">Scope</th>
+                        <th style="padding: 4px;">Note</th>
+                        <th style="padding: 4px;">Action</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for n in notes %}
+                        <tr style="border-bottom: 1px solid rgba(128,128,128,0.2);">
+                            <td style="padding: 4px; white-space: nowrap;">{{ n.created_at|post_date }}</td>
+                            <td style="padding: 4px;">{{ n.staff_user.username|default:"System" }}</td>
+                            <td style="padding: 4px;">{% if n.board %}/{{ n.board.uri }}/{% else %}Global{% endif %}</td>
+                            <td style="padding: 4px; white-space: pre-wrap;">{{ n.note }}</td>
+                            <td style="padding: 4px;">
+                                {% if can_delete_note %}
+                                    {% if n.board or not is_scoped_mod %}
+                                    <form method="post" action="{% url 'board:mod_delete_poster_note' target_ip_hash n.id %}" style="display:inline;">
+                                        {% csrf_token %}
+                                        <button type="submit" style="font-size: 8pt;">Delete</button>
+                                    </form>
+                                    {% else %}
+                                    &mdash;
+                                    {% endif %}
+                                {% else %}
+                                &mdash;
+                                {% endif %}
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p style="margin: 4px 0; font-size: 8.5pt; color: #666;">No staff notes recorded for this poster hash.</p>
+        {% endif %}
+    </fieldset>
+
+    <!-- Ban History -->
+    <fieldset style="margin-bottom: 14px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Ban History ({{ bans|length }})</strong></legend>
+        {% if bans %}
+            <table style="width: 100%; border-collapse: collapse; font-size: 8.5pt;">
+                <thead>
+                    <tr style="border-bottom: 1px solid var(--hr-color, #b7c5d9); text-align: left;">
+                        <th style="padding: 4px;">Issued</th>
+                        <th style="padding: 4px;">Scope</th>
+                        <th style="padding: 4px;">Status</th>
+                        <th style="padding: 4px;">Reason</th>
+                        <th style="padding: 4px;">By</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for ban in bans %}
+                        <tr style="border-bottom: 1px solid rgba(128,128,128,0.2);">
+                            <td style="padding: 4px; white-space: nowrap;">{{ ban.created_at|post_date }}</td>
+                            <td style="padding: 4px;">{% if ban.board %}/{{ ban.board.uri }}/{% else %}Global{% endif %}{% if ban.is_range_ban %} (Range){% endif %}</td>
+                            <td style="padding: 4px;">{% if ban.is_active %}<strong style="color: #af0a0f;">Active</strong>{% else %}Expired{% endif %}</td>
+                            <td style="padding: 4px;">{{ ban.reason }}</td>
+                            <td style="padding: 4px;">{{ ban.staff_user.username|default:"System" }}</td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p style="margin: 4px 0; font-size: 8.5pt; color: #666;">No bans on record for this poster hash.</p>
+        {% endif %}
+    </fieldset>
+
+    <!-- Recent Posts -->
+    <fieldset style="margin-bottom: 14px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Recent Posts (showing up to 50 of {{ total_post_count }})</strong></legend>
+        {% if recent_posts %}
+            <table style="width: 100%; border-collapse: collapse; font-size: 8.5pt;">
+                <thead>
+                    <tr style="border-bottom: 1px solid var(--hr-color, #b7c5d9); text-align: left;">
+                        <th style="padding: 4px;">Post</th>
+                        <th style="padding: 4px;">Date</th>
+                        <th style="padding: 4px;">Snippet</th>
+                        <th style="padding: 4px;">File</th>
+                        <th style="padding: 4px;">Actions</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for p in recent_posts %}
+                        <tr style="border-bottom: 1px solid rgba(128,128,128,0.2);">
+                            <td style="padding: 4px; white-space: nowrap;">
+                                <a href="{% url 'board:thread' p.board.uri p.thread_id %}#p{{ p.post_num }}">/{{ p.board.uri }}/ No. {{ p.post_num }}</a>{% if p.is_op %} <strong>(OP)</strong>{% endif %}
+                            </td>
+                            <td style="padding: 4px; white-space: nowrap;">{{ p.created_at|post_date }}</td>
+                            <td style="padding: 4px;">{{ p.subject|default:"" }} {{ p.content|truncatechars:120 }}</td>
+                            <td style="padding: 4px;">{% if p.image %}<a href="{{ p.image.url }}" target="_blank">{{ p.file_name|truncatechars:24 }}</a>{% else %}-{% endif %}</td>
+                            <td style="padding: 4px; white-space: nowrap;">
+                                [<a href="{% url 'board:post_actions' p.board.uri p.id %}">Manage</a>]
+                            </td>
+                        </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        {% else %}
+            <p style="margin: 4px 0; font-size: 8.5pt; color: #666;">No remaining posts found for this poster hash.</p>
+        {% endif %}
+    </fieldset>
+
+    {% if perms.board.delete_post and avail_boards %}
+    <!-- Bulk Purge -->
+    <fieldset style="padding: 10px; border: 1px solid #ba2121;">
+        <legend><strong style="color: #af0a0f;">Purge All Posts by This Poster Hash</strong></legend>
+        <div style="display: flex; flex-wrap: wrap; gap: 8px; align-items: center;">
+            {% for b in avail_boards %}
+                <form method="post" action="{% url 'board:mod_purge_poster' b.uri %}" style="display: inline-block;">
+                    {% csrf_token %}
+                    <input type="hidden" name="ip_hash" value="{{ target_ip_hash }}">
+                    <input type="hidden" name="scope" value="board">
+                    <button type="submit" class="staff-btn">[D+] Purge on /{{ b.uri }}/</button>
+                </form>
+            {% endfor %}
+            {% if can_global_ban %}
+                <form method="post" action="{% url 'board:mod_purge_poster' avail_boards.0.uri %}" style="display: inline-block;">
+                    {% csrf_token %}
+                    <input type="hidden" name="ip_hash" value="{{ target_ip_hash }}">
+                    <input type="hidden" name="scope" value="global">
+                    <button type="submit" class="staff-btn">[D++] Purge Across ALL Boards</button>
+                </form>
+            {% endif %}
+        </div>
+    </fieldset>
+    {% endif %}
+</div>
+{% endblock %}

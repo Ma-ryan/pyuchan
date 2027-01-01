@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import io
@@ -6,6 +7,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from collections import defaultdict
 from datetime import timedelta
 
@@ -26,10 +28,16 @@ from .conf import (
     ALLOWED_EXTENSIONS,
     ALLOWED_IMAGE_EXTENSIONS,
     ALLOW_EMPTY_COMMENT_WITH_FILE,
+    ANTI_BUMP_FLOOD,
     IP_HASH_SECRET,
     MAX_BODY_LENGTH,
+    MAX_BODY_LINES,
+    MAX_CITES_PER_POST,
+    MAX_COMBINING_CHARS,
     MAX_CROSS_MENTIONS_PER_POST,
     MAX_FILE_SIZE,
+    MAX_LINKS_PER_POST,
+    POSTER_ID_LENGTH,
     STRIP_IMAGE_METADATA,
     THREADS_PER_PAGE,
     DEFAULT_ANONYMOUS_NAME,
@@ -47,9 +55,22 @@ from .image_meta import (
     strip_png_metadata,
     strip_webp_metadata,
 )
-from .jxl import strip_jxl_metadata, validate_jxl_before_decode
+from .jxl import parse_jxl_dimensions, strip_jxl_metadata, validate_jxl_before_decode
 from .media_metadata import extract_image_metadata
-from .models import Ban, BanAppeal, Board, HomepageConfig, Post, Thread, Report, BannedFile, WordFilter, AuditLog
+from .models import (
+    AuditLog,
+    Ban,
+    BanAppeal,
+    BannedFile,
+    Board,
+    HomepageConfig,
+    Post,
+    PostAttachment,
+    PosterNote,
+    Report,
+    Thread,
+    WordFilter,
+)
 from .tasks import process_post_media_task
 from .tripcode import MAX_NAME_LENGTH, parse_name_field
 
@@ -168,11 +189,18 @@ def check_duplicate_file_hash(ip_address: str, file_hash: str):
     ip_h = hash_ip(ip_address)
     window_start = timezone.now() - timedelta(seconds=DUPLICATE_CHECK_WINDOW_SECONDS)
 
-    is_duplicate = Post.objects.filter(
-        ip_hash=ip_h,
-        file_hash=file_hash,
-        created_at__gte=window_start
-    ).exists()
+    is_duplicate = (
+        Post.objects.filter(
+            ip_hash=ip_h,
+            file_hash=file_hash,
+            created_at__gte=window_start,
+        ).exists()
+        or PostAttachment.objects.filter(
+            post__ip_hash=ip_h,
+            file_hash=file_hash,
+            post__created_at__gte=window_start,
+        ).exists()
+    )
 
     if is_duplicate:
         raise DuplicateFileException("Duplicate file detected. You recently uploaded this file.")
@@ -476,6 +504,239 @@ def create_post_report(post_id: int, reason: str, ip: str, board: Board | None =
     return True, "Report submitted successfully."
 
 
+def compute_poster_id(thread_id: int, ip_hash: str) -> dict | None:
+    """
+    Computes a deterministic, thread-scoped Poster ID and WCAG-readable badge
+    colors from a post's ip_hash without ever exposing the raw ip_hash.
+    """
+    if not ip_hash or not thread_id:
+        return None
+    digest = hmac.new(
+        _ip_hash_secret(),
+        f"poster_id:{thread_id}:{ip_hash}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    code = base64.b32encode(digest[:6]).decode("ascii").rstrip("=")[:max(4, min(int(POSTER_ID_LENGTH or 8), 12))]
+    r, g, b = digest[6], digest[7], digest[8]
+    luma = 0.299 * r + 0.587 * g + 0.114 * b
+    fg = "#000000" if luma >= 145 else "#ffffff"
+    bg = f"#{r:02x}{g:02x}{b:02x}"
+    return {"id": code, "bg": bg, "fg": fg}
+
+
+_URL_COUNT_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_CITE_COUNT_RE = re.compile(r"(?:>>>/[a-zA-Z0-9_-]+/(?:>>)?\d{1,9}|(?<![>/])>>\d{1,9})(?!\d)")
+
+
+def strip_excess_combining_chars(text: str, max_combining: int | None = None) -> str:
+    """
+    Limits consecutive Unicode combining marks (Zalgo defense) while preserving
+    legitimate diacritics in non-English languages.
+    """
+    limit = MAX_COMBINING_CHARS if max_combining is None else max_combining
+    if not text or not limit or limit <= 0:
+        return text
+    out = []
+    run = 0
+    for ch in text:
+        if unicodedata.category(ch) in ("Mn", "Me"):
+            run += 1
+            if run <= limit:
+                out.append(ch)
+        else:
+            run = 0
+            out.append(ch)
+    return "".join(out)
+
+
+def validate_post_content_limits(content: str) -> None:
+    if not content:
+        return
+    if MAX_BODY_LINES > 0:
+        line_count = len(content.splitlines())
+        if line_count > MAX_BODY_LINES:
+            raise ValidationError(f"Post contains too many lines ({line_count}; maximum is {MAX_BODY_LINES}).")
+    if MAX_LINKS_PER_POST > 0:
+        link_count = len(_URL_COUNT_RE.findall(content))
+        if link_count > MAX_LINKS_PER_POST:
+            raise ValidationError(f"Post contains too many links ({link_count}; maximum is {MAX_LINKS_PER_POST}).")
+    if MAX_CITES_PER_POST > 0:
+        cite_count = len(_CITE_COUNT_RE.findall(content))
+        if cite_count > MAX_CITES_PER_POST:
+            raise ValidationError(f"Post contains too many post citations ({cite_count}; maximum is {MAX_CITES_PER_POST}).")
+
+
+def check_board_hourly_thread_limit(board: Board) -> None:
+    limit = board.effective_max_threads_per_hour
+    if limit <= 0:
+        return
+    cutoff = timezone.now() - timedelta(hours=1)
+    recent_count = Thread.objects.filter(board=board, created_at__gte=cutoff).count()
+    if recent_count >= limit:
+        raise ValidationError(
+            f"Hourly thread limit ({limit}/hour) reached on /{board.uri}/. Please reply to an existing thread."
+        )
+
+
+def check_board_duplicate_file(board: Board, file_hash: str, thread_id: int | None = None) -> None:
+    mode = getattr(board, "reject_duplicate_files", "none") or "none"
+    if not file_hash or mode == "none":
+        return
+    if mode == "thread":
+        if thread_id is None:
+            return
+        exists = (
+            Post.objects.filter(thread_id=thread_id, file_hash=file_hash).exists()
+            or PostAttachment.objects.filter(post__thread_id=thread_id, file_hash=file_hash).exists()
+        )
+        if exists:
+            raise ValidationError("That file has already been posted in this thread.")
+    elif mode == "board":
+        exists = (
+            Post.objects.filter(board=board, thread__is_archived=False, file_hash=file_hash).exists()
+            or PostAttachment.objects.filter(post__board=board, post__thread__is_archived=False, file_hash=file_hash).exists()
+        )
+        if exists:
+            raise ValidationError(f"That file already exists on /{board.uri}/.")
+
+
+def recalculate_thread_bump(thread: Thread) -> None:
+    """
+    Anti-bump-flood rollback: recalculates thread.last_bumped from the latest
+    remaining bumping post (or OP) when a reply is deleted. Never advances
+    last_bumped forward (e.g. on bumplocked threads or threads past bump_limit).
+    """
+    if not ANTI_BUMP_FLOOD:
+        return
+    board = thread.board
+    qs = thread.posts.order_by("post_num").only("id", "is_op", "email", "created_at")
+    limit = board.bump_limit if (board.bump_limit > 0 and not thread.is_cyclical) else None
+    posts_list = list(qs[:limit]) if limit else list(qs)
+    last_ts = thread.created_at
+    for p in posts_list:
+        if p.is_op or (p.email or "").strip().lower() != "sage":
+            last_ts = p.created_at
+    if thread.last_bumped:
+        last_ts = min(thread.last_bumped, last_ts)
+    Thread.objects.filter(id=thread.id).update(last_bumped=last_ts)
+
+
+def purge_posts_by_ip_hash(
+    ip_hash: str,
+    staff_user,
+    board: Board | None = None,
+) -> tuple[int, int]:
+    """
+    Purges all posts authored by `ip_hash` either on `board` ([D+]) or globally
+    across all boards ([D++]). Returns (deleted_threads, deleted_replies).
+    """
+    if not ip_hash:
+        return 0, 0
+
+    deleted_threads = 0
+    deleted_replies = 0
+    affected_thread_ids = set()
+
+    with transaction.atomic():
+        qs = Post.objects.select_for_update().select_related("thread", "board").filter(ip_hash=ip_hash)
+        if board is not None:
+            qs = qs.filter(board=board)
+        posts = list(qs.order_by("-is_op", "-post_num"))
+
+        deleted_thread_ids = set()
+        for post in posts:
+            if not post.is_op:
+                continue
+            thread = post.thread
+            if thread.id in deleted_thread_ids:
+                continue
+            for member in thread.posts.all():
+                delete_post_media(member)
+            deleted_thread_ids.add(thread.id)
+            thread.delete()
+            deleted_threads += 1
+
+        for post in posts:
+            if post.is_op or post.thread_id in deleted_thread_ids:
+                continue
+            t_id = post.thread_id
+            delete_post_media(post)
+            post.delete()
+            Thread.objects.filter(id=t_id).update(post_count=Greatest(F("post_count") - 1, 0))
+            affected_thread_ids.add(t_id)
+            deleted_replies += 1
+
+        for t_id in affected_thread_ids:
+            thread = Thread.objects.select_related("board").filter(id=t_id).first()
+            if thread:
+                recalculate_thread_bump(thread)
+
+        if deleted_threads or deleted_replies:
+            scope = f"/{board.uri}/" if board is not None else "ALL BOARDS"
+            log_staff_action(
+                staff_user=staff_user,
+                action="purge_poster",
+                board=board,
+                details=f"Purged {deleted_threads} thread(s) and {deleted_replies} reply/replies [{scope}]",
+                ip_hash=ip_hash,
+            )
+
+    return deleted_threads, deleted_replies
+
+
+def delete_attachment_media(att: PostAttachment) -> None:
+    image_rel = None
+    image_abs = None
+    if att.image:
+        image_rel = att.image.name
+        try:
+            image_abs = att.image.path
+        except ValueError:
+            image_abs = None
+        att.image = None
+
+    thumb_rel = None
+    thumb_abs = None
+    if att.thumbnail:
+        thumb_rel = att.thumbnail.name
+        try:
+            thumb_abs = att.thumbnail.path
+        except ValueError:
+            thumb_abs = None
+        att.thumbnail = None
+
+    PostAttachment.objects.filter(id=att.id).update(
+        image=None,
+        thumbnail=None,
+        file_name="",
+        file_hash="",
+        file_size=0,
+        image_width=None,
+        image_height=None,
+        media_duration=None,
+        image_metadata=None,
+        is_file_deleted=True,
+    )
+
+    def _cleanup():
+        if image_rel and image_abs:
+            if not Post.objects.filter(image=image_rel).exists() and not PostAttachment.objects.filter(image=image_rel).exists():
+                try:
+                    if os.path.isfile(image_abs):
+                        os.remove(image_abs)
+                except OSError:
+                    pass
+        if thumb_rel and thumb_abs:
+            if not Post.objects.filter(thumbnail=thumb_rel).exists() and not PostAttachment.objects.filter(thumbnail=thumb_rel).exists():
+                try:
+                    if os.path.isfile(thumb_abs):
+                        os.remove(thumb_abs)
+                except OSError:
+                    pass
+
+    transaction.on_commit(_cleanup)
+
+
 def delete_post_media(post: Post) -> None:
     """
     Safely disassociates media references in DB immediately and schedules
@@ -525,16 +786,19 @@ def delete_post_media(post: Post) -> None:
         is_file_deleted=True
     )
 
+    for att in list(PostAttachment.objects.filter(post_id=post.id)):
+        delete_attachment_media(att)
+
     def _cleanup_files():
         if image_rel and image_abs:
-            if not Post.objects.filter(image=image_rel).exists():
+            if not Post.objects.filter(image=image_rel).exists() and not PostAttachment.objects.filter(image=image_rel).exists():
                 try:
                     if os.path.isfile(image_abs):
                         os.remove(image_abs)
                 except OSError:
                     pass
         if thumb_rel and thumb_abs:
-            if not Post.objects.filter(thumbnail=thumb_rel).exists():
+            if not Post.objects.filter(thumbnail=thumb_rel).exists() and not PostAttachment.objects.filter(thumbnail=thumb_rel).exists():
                 try:
                     if os.path.isfile(thumb_abs):
                         os.remove(thumb_abs)
@@ -566,7 +830,8 @@ def delete_post_or_file(post_id: int, password: str, file_only: bool = False, bo
             # Note: 'post.is_file_deleted' is intentionally NOT part of this
             # guard. A post whose file was already deleted must return an error
             # here, not a spurious success.
-            if not post.image:
+            has_any_file = bool(post.image) or PostAttachment.objects.filter(post_id=post.id).exclude(image="").exclude(image__isnull=True).exists()
+            if not has_any_file:
                 return False, "This post has no attached file.", False
             delete_post_media(post)
             return True, "File removed successfully.", False
@@ -582,6 +847,7 @@ def delete_post_or_file(post_id: int, password: str, file_only: bool = False, bo
             Thread.objects.filter(id=thread.id).update(
                 post_count=Greatest(F('post_count') - 1, 0)
             )
+            recalculate_thread_bump(thread)
             return True, "Post deleted successfully.", False
 
 
@@ -622,6 +888,41 @@ def _strip_static_image_metadata(raw_data: bytes, ext: str) -> bytes:
         return stripped
     except Exception:
         raise ValidationError("The uploaded file is not a valid or supported image.")
+
+
+def _extract_image_dimensions(raw_bytes: bytes, ext: str) -> tuple[int | None, int | None]:
+    """
+    Synchronously extracts display (width, height) from image headers without
+    full pixel decoding, respecting EXIF orientation 5..8 swaps so resolutions
+    appear immediately on upload even before the Huey thumbnail worker runs.
+    """
+    if ext not in ALLOWED_IMAGE_EXTENSIONS or not raw_bytes:
+        return None, None
+
+    width, height = None, None
+    orient = 1
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            width, height = img.size
+            try:
+                orient = int(img.getexif().get(0x0112, 1))
+            except Exception:
+                orient = 1
+    except Exception:
+        width, height = None, None
+
+    if (not width or not height) and ext == '.jxl':
+        dims = parse_jxl_dimensions(raw_bytes)
+        if dims:
+            width, height = dims
+
+    if not width or not height or width <= 0 or height <= 0:
+        return None, None
+
+    if orient in (5, 6, 7, 8):
+        width, height = height, width
+
+    return int(width), int(height)
 
 
 def prepare_raw_upload(uploaded_file, board: Board | None = None):
@@ -737,6 +1038,7 @@ def create_post(
     content: str = "",
     password: str | None = None,
     file=None,
+    extra_files: list | None = None,
     ip: str | None = None,
     is_spoiler: bool = False,
     capcode: str = 'none',
@@ -787,44 +1089,62 @@ def create_post(
             board_id=board_id,
         )
 
-        # Re-enforce length and non-empty invariants after word filter replacements
-        clean_name = (clean_name or "").strip()[:MAX_NAME_LENGTH]
-        subject = (subject or "").strip()[:100]
-        content = (content or "")[:board_cfg.effective_max_body_length]
+        # Re-enforce length, Zalgo/combining-char, and non-empty invariants after word filter replacements
+        clean_name = strip_excess_combining_chars((clean_name or "").strip())[:MAX_NAME_LENGTH]
+        subject = strip_excess_combining_chars((subject or "").strip())[:100]
+        content = strip_excess_combining_chars(content or "")[:board_cfg.effective_max_body_length]
+        validate_post_content_limits(content)
 
         if board_cfg.forced_anonymity or (not clean_name and not tripcode):
             clean_name = board_cfg.effective_default_anonymous_name
             if board_cfg.forced_anonymity:
                 tripcode = ""
 
-        if file and not board_cfg.effective_allow_files:
+        extra_files_list = [ef for ef in (extra_files or []) if ef]
+        all_incoming_files = ([file] if file else []) + extra_files_list
+        if all_incoming_files and not board_cfg.effective_allow_files:
             raise ValidationError("File uploads are disabled on this board.")
+        if len(all_incoming_files) > board_cfg.effective_max_files:
+            raise ValidationError(f"You can attach at most {board_cfg.effective_max_files} file(s) per post on /{board_cfg.uri}/.")
 
-        if not content.strip() and not file:
+        if not content.strip() and not all_incoming_files:
             raise WordBlockedException("Post rejected: Comment is empty after filtering.")
-        if file and not content.strip() and not board_cfg.effective_allow_empty_comment_with_file:
+        if all_incoming_files and not content.strip() and not board_cfg.effective_allow_empty_comment_with_file:
             raise WordBlockedException("Post rejected: Comment is empty after filtering.")
 
         clean_email = (email or "").strip().lower()
         is_sage = clean_email == "sage"
 
-        clean_image = None
-        original_filename = ""
-        file_hash = ""
-        file_size = 0
-        image_metadata = None
-
-        if file:
-            clean_image, original_filename, file_hash, file_size = prepare_raw_upload(file, board=board_cfg)
-            check_banned_file_hash(file_hash)
+        prepared_files = []
+        seen_batch_hashes = set()
+        for incoming in all_incoming_files:
+            c_img, orig_name, f_hash, f_size = prepare_raw_upload(incoming, board=board_cfg)
+            check_banned_file_hash(f_hash)
+            if f_hash in seen_batch_hashes and board_cfg.reject_duplicate_files != "none":
+                raise ValidationError("Duplicate files cannot be attached in the same post.")
+            seen_batch_hashes.add(f_hash)
             if ip:
-                check_duplicate_file_hash(ip, file_hash)
-            if not board_cfg.effective_strip_metadata:
-                ext = os.path.splitext(clean_image.name)[1].lower()
-                if ext in ALLOWED_IMAGE_EXTENSIONS:
-                    clean_image.seek(0)
-                    image_metadata = extract_image_metadata(clean_image.read(), ext)
-                    clean_image.seek(0)
+                check_duplicate_file_hash(ip, f_hash)
+            img_meta = None
+            img_w, img_h = None, None
+            ext = os.path.splitext(c_img.name)[1].lower()
+            if ext in ALLOWED_IMAGE_EXTENSIONS:
+                c_img.seek(0)
+                img_bytes = c_img.read()
+                c_img.seek(0)
+                img_w, img_h = _extract_image_dimensions(img_bytes, ext)
+                if not board_cfg.effective_strip_metadata:
+                    img_meta = extract_image_metadata(img_bytes, ext)
+            prepared_files.append((c_img, orig_name, f_hash, f_size, img_meta, img_w, img_h))
+
+        if prepared_files:
+            clean_image, original_filename, file_hash, file_size, image_metadata, image_width, image_height = prepared_files[0]
+            prepared_extras = prepared_files[1:]
+        else:
+            clean_image, original_filename, file_hash, file_size, image_metadata, image_width, image_height = (
+                None, "", "", 0, None, None, None
+            )
+            prepared_extras = []
 
         with transaction.atomic():
             board = Board.objects.select_for_update().get(id=board_id)
@@ -834,12 +1154,17 @@ def create_post(
                 check_ip_banned(ip_h, board_id, subnet_hash=subnet_h)
                 check_spam_cooldowns(ip, is_thread=is_thread, cooldown_seconds=cooldown)
                 check_duplicate_content(ip, content)
-                if file_hash:
-                    check_duplicate_file_hash(ip, file_hash)
+                for item in prepared_files:
+                    check_duplicate_file_hash(ip, item[2])
 
             is_op_post = (thread_id is None)
 
+            for item in prepared_files:
+                check_board_duplicate_file(board, item[2], thread_id=thread_id)
+
             if is_op_post:
+                if not is_staff:
+                    check_board_hourly_thread_limit(board)
                 board.last_post_number += 1
                 board.save(update_fields=["last_post_number"])
                 thread = Thread.objects.create(
@@ -855,14 +1180,30 @@ def create_post(
                 if thread.is_locked and not is_staff:
                     raise ThreadLockedException()
                 max_posts = board.effective_max_thread_posts
-                if thread.post_count >= max_posts:
+
+                if thread.is_cyclical:
+                    cycle_cap = board.bump_limit if board.bump_limit > 0 else max_posts
+                    cycle_cap = max(2, min(cycle_cap, max_posts))
+                    overflow = (thread.post_count + 1) - cycle_cap
+                    if overflow > 0:
+                        oldest_replies = list(
+                            thread.posts.filter(is_op=False).order_by("post_num")[:overflow]
+                        )
+                        for old_reply in oldest_replies:
+                            delete_post_media(old_reply)
+                            old_reply.delete()
+                        thread.post_count = max(1, thread.post_count - len(oldest_replies))
+                elif thread.post_count >= max_posts:
                     raise ThreadFullException(max_posts)
 
                 board.last_post_number += 1
                 board.save(update_fields=["last_post_number"])
                 thread.post_count += 1
 
-                can_bump = (board.bump_limit == 0) or (thread.post_count <= board.bump_limit)
+                can_bump = (
+                    (not thread.is_bumplocked)
+                    and (thread.is_cyclical or (board.bump_limit == 0) or (thread.post_count <= board.bump_limit))
+                )
                 if not is_sage and can_bump and not thread.is_locked:
                     thread.last_bumped = timezone.now()
 
@@ -886,12 +1227,27 @@ def create_post(
                 file_name=original_filename[:255],
                 file_hash=file_hash,
                 file_size=file_size,
-                image_width=None,
-                image_height=None,
+                image_width=image_width,
+                image_height=image_height,
                 image_metadata=image_metadata,
-                is_spoiler=bool(is_spoiler and file and board.allow_spoilers),
+                is_spoiler=bool(is_spoiler and clean_image and board.allow_spoilers),
                 capcode=capcode if (is_staff and capcode in ('mod', 'admin')) else 'none',
             )
+
+            for idx, (ex_img, ex_name, ex_hash, ex_size, ex_meta, ex_w, ex_h) in enumerate(prepared_extras, start=1):
+                PostAttachment.objects.create(
+                    post=post,
+                    order=idx,
+                    image=ex_img,
+                    thumbnail=None,
+                    file_name=ex_name[:255],
+                    file_hash=ex_hash,
+                    file_size=ex_size,
+                    image_width=ex_w,
+                    image_height=ex_h,
+                    image_metadata=ex_meta,
+                    is_spoiler=bool(is_spoiler and board.allow_spoilers),
+                )
 
             if content:
                 local_nums = list(dict.fromkeys(
@@ -937,7 +1293,7 @@ def create_post(
                         if cross_targets:
                             post.mentions.add(*cross_targets)
 
-            if file:
+            if prepared_files:
                 transaction.on_commit(lambda pid=post.id: process_post_media_task(pid))
 
             return post
@@ -1027,12 +1383,17 @@ def get_homepage_stats(config: HomepageConfig) -> dict:
         stats["current_users_display"] = f"{users_val:,}"
 
     if config.show_stat_active_content:
-        total_bytes = (
+        post_bytes = (
             Post.objects.filter(board__is_hidden=False, board__staff_only=False)
             .aggregate(total=Sum("file_size"))["total"]
             or 0
         )
-        stats["active_content"] = format_active_content_size(total_bytes)
+        att_bytes = (
+            PostAttachment.objects.filter(post__board__is_hidden=False, post__board__staff_only=False)
+            .aggregate(total=Sum("file_size"))["total"]
+            or 0
+        )
+        stats["active_content"] = format_active_content_size(post_bytes + att_bytes)
 
     return stats
 

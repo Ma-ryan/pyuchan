@@ -21,6 +21,7 @@ from .conf import (
     DEFAULT_BAN_DURATION_DAYS,
     MAX_BAN_DURATION_DAYS,
     MAX_FILE_SIZE,
+    MAX_FILES_PER_POST,
 )
 from .jxl import validate_jxl_before_decode
 from .models import (
@@ -34,6 +35,8 @@ from .models import (
     HomepageConfig,
     HomepageLink,
     Post,
+    PostAttachment,
+    PosterNote,
     Report,
     Thread,
     WordFilter,
@@ -43,6 +46,7 @@ from .services import (
     get_scoped_board_ids,
     log_staff_action,
     move_thread_to_board,
+    recalculate_thread_bump,
     sanitize_homepage_url,
     user_can_issue_global_ban,
 )
@@ -163,45 +167,6 @@ class WordFilterAdmin(admin.ModelAdmin):
             if scoped_ids is not None:
                 kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
-
-    def delete_model(self, request, obj):
-        with transaction.atomic():
-            op = obj.posts.filter(is_op=True).first()
-            p_num = op.post_num if op else None
-            p_ip = op.ip_hash if op else ""
-            p_board = obj.board
-            t_id = obj.id
-            for rep in obj.posts.all():
-                delete_post_media(rep)
-            obj.delete()
-            log_staff_action(
-                staff_user=request.user,
-                action='delete_thread',
-                board=p_board,
-                details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin",
-                post_num=p_num,
-                ip_hash=p_ip,
-            )
-
-    def delete_queryset(self, request, queryset):
-        with transaction.atomic():
-            for thread in queryset.select_related('board'):
-                op = thread.posts.filter(is_op=True).first()
-                p_num = op.post_num if op else None
-                p_ip = op.ip_hash if op else ""
-                p_board = thread.board
-                t_id = thread.id
-                for rep in thread.posts.all():
-                    delete_post_media(rep)
-                thread.delete()
-                log_staff_action(
-                    staff_user=request.user,
-                    action='delete_thread',
-                    board=p_board,
-                    details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin bulk delete",
-                    post_num=p_num,
-                    ip_hash=p_ip,
-                )
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)
@@ -609,6 +574,13 @@ class BoardAdminForm(forms.ModelForm):
                 raise ValidationError(f"Cannot exceed the global MAX_FILE_SIZE of {global_mb} MB.")
         return val
 
+    def clean_max_files(self):
+        val = self.cleaned_data.get('max_files')
+        global_cap = max(1, int(MAX_FILES_PER_POST or 1))
+        if val is None or val < 1 or val > global_cap:
+            raise ValidationError(f"Maximum files per post must be between 1 and {global_cap} (global MAX_FILES_PER_POST).")
+        return val
+
 
 @admin.register(Board)
 class BoardAdmin(admin.ModelAdmin):
@@ -616,7 +588,7 @@ class BoardAdmin(admin.ModelAdmin):
     list_display = ('uri', 'title', 'layout', 'category', 'display_order', 'is_nsfw', 'is_hidden', 'staff_only', 'allow_files', 'bump_limit', 'max_pages', 'last_post_number')
     list_display_links = ('uri', 'title')
     list_editable = ('layout', 'category', 'display_order', 'is_nsfw', 'is_hidden', 'staff_only', 'bump_limit', 'max_pages')
-    list_filter = ('layout', 'category', 'is_nsfw', 'is_hidden', 'staff_only', 'forced_anonymity', 'allow_files', 'strip_metadata', 'show_metadata_viewer', 'default_style')
+    list_filter = ('layout', 'category', 'is_nsfw', 'is_hidden', 'staff_only', 'forced_anonymity', 'enable_poster_ids', 'allow_files', 'strip_metadata', 'show_metadata_viewer', 'reject_duplicate_files', 'default_style')
     list_select_related = ('category',)
     search_fields = ('uri', 'title', 'subtitle', 'rules')
     filter_horizontal = ('moderators',)
@@ -633,6 +605,7 @@ class BoardAdmin(admin.ModelAdmin):
             'fields': (
                 'default_anonymous_name',
                 'forced_anonymity',
+                'enable_poster_ids',
                 'require_file_on_op',
                 'allow_files',
                 'allow_spoilers',
@@ -648,6 +621,8 @@ class BoardAdmin(admin.ModelAdmin):
                 'allow_documents',
                 'strip_metadata',
                 'show_metadata_viewer',
+                'max_files',
+                'reject_duplicate_files',
                 'allowed_extensions',
                 'max_file_size_mb',
                 'max_body_length',
@@ -670,6 +645,7 @@ class BoardAdmin(admin.ModelAdmin):
             'fields': (
                 'thread_cooldown_seconds',
                 'reply_cooldown_seconds',
+                'max_threads_per_hour',
                 'captcha_on_thread',
                 'captcha_on_reply',
             ),
@@ -736,11 +712,11 @@ class PostInline(admin.TabularInline):
 
 @admin.register(Thread)
 class ThreadAdmin(admin.ModelAdmin):
-    list_display = ('id', 'board', 'is_sticky', 'is_locked', 'is_archived', 'post_count', 'last_bumped', 'created_at')
-    list_filter = ('board', 'is_sticky', 'is_locked', 'is_archived')
+    list_display = ('id', 'board', 'is_sticky', 'is_locked', 'is_bumplocked', 'is_cyclical', 'is_archived', 'post_count', 'last_bumped', 'created_at')
+    list_filter = ('board', 'is_sticky', 'is_locked', 'is_bumplocked', 'is_cyclical', 'is_archived')
     search_fields = ('id', 'posts__content')
     ordering = ('-is_sticky', '-last_bumped')
-    actions = ['toggle_sticky', 'toggle_lock', move_thread_admin_action]
+    actions = ['toggle_sticky', 'toggle_lock', 'toggle_bumplock', 'toggle_cycle', move_thread_admin_action]
     list_select_related = ('board',)
     inlines = [PostInline]
 
@@ -823,6 +799,101 @@ class ThreadAdmin(admin.ModelAdmin):
                 details=f"{state_str} thread {thread.id} via admin",
             )
 
+    @admin.action(description="Toggle bumplock (sage) status", permissions=['change'])
+    def toggle_bumplock(self, request, queryset):
+        for thread in queryset.select_related('board'):
+            thread.is_bumplocked = not thread.is_bumplocked
+            thread.save(update_fields=['is_bumplocked'])
+            state_str = "Bumplocked" if thread.is_bumplocked else "Un-bumplocked"
+            log_staff_action(
+                staff_user=request.user,
+                action='toggle_bumplock',
+                board=thread.board,
+                details=f"{state_str} thread {thread.id} via admin",
+            )
+
+    @admin.action(description="Toggle cyclical status", permissions=['change'])
+    def toggle_cycle(self, request, queryset):
+        for thread in queryset.select_related('board'):
+            thread.is_cyclical = not thread.is_cyclical
+            thread.save(update_fields=['is_cyclical'])
+            state_str = "Enabled cyclical mode on" if thread.is_cyclical else "Disabled cyclical mode on"
+            log_staff_action(
+                staff_user=request.user,
+                action='toggle_cycle',
+                board=thread.board,
+                details=f"{state_str} thread {thread.id} via admin",
+            )
+
+
+@admin.register(PosterNote)
+class PosterNoteAdmin(admin.ModelAdmin):
+    list_display = ('short_hash', 'board', 'staff_user', 'short_note', 'created_at')
+    list_filter = ('board', 'created_at', 'staff_user')
+    search_fields = ('ip_hash', 'note', 'staff_user__username')
+    list_select_related = ('board', 'staff_user')
+
+    def short_hash(self, obj):
+        return obj.ip_hash[:12] + "..."
+    short_hash.short_description = "Poster Hash"
+
+    def short_note(self, obj):
+        return (obj.note[:80] + "...") if len(obj.note) > 80 else obj.note
+    short_note.short_description = "Note"
+
+    def get_queryset(self, request):
+        qs = super().get_queryset(request)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None:
+            return qs.filter(Q(board_id__in=scoped_ids) | Q(board__isnull=True))
+        return qs
+
+    def formfield_for_foreignkey(self, db_field, request, **kwargs):
+        if db_field.name == 'board':
+            scoped_ids = get_scoped_board_ids(request.user)
+            if scoped_ids is not None:
+                kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
+        return super().formfield_for_foreignkey(db_field, request, **kwargs)
+
+    def get_form(self, request, obj=None, **kwargs):
+        form = super().get_form(request, obj, **kwargs)
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and 'board' in form.base_fields:
+            form.base_fields['board'].required = True
+            form.base_fields['board'].empty_label = None
+        return form
+
+    def has_change_permission(self, request, obj=None):
+        if not super().has_change_permission(request, obj):
+            return False
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and obj is not None:
+            return obj.board_id is not None and obj.board_id in scoped_ids
+        return True
+
+    def has_delete_permission(self, request, obj=None):
+        if not super().has_delete_permission(request, obj):
+            return False
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and obj is not None:
+            return obj.board_id is not None and obj.board_id in scoped_ids
+        return True
+
+    def save_model(self, request, obj, form, change):
+        scoped_ids = get_scoped_board_ids(request.user)
+        if scoped_ids is not None and (obj.board_id is None or obj.board_id not in scoped_ids):
+            raise PermissionDenied("Board-scoped moderators can only create or modify notes on their assigned boards.")
+        if not obj.staff_user:
+            obj.staff_user = request.user
+        super().save_model(request, obj, form, change)
+        log_staff_action(
+            staff_user=request.user,
+            action='poster_note',
+            board=obj.board,
+            details=f"{'Updated' if change else 'Added'} poster note via admin",
+            ip_hash=obj.ip_hash,
+        )
+
 
 @admin.register(Post)
 class PostAdmin(admin.ModelAdmin):
@@ -897,6 +968,7 @@ class PostAdmin(admin.ModelAdmin):
                 Thread.objects.filter(id=thread.id).update(
                     post_count=Greatest(F('post_count') - 1, 0)
                 )
+                recalculate_thread_bump(thread)
                 log_staff_action(
                     staff_user=request.user,
                     action='delete_post',
@@ -908,6 +980,7 @@ class PostAdmin(admin.ModelAdmin):
 
     def delete_queryset(self, request, queryset):
         deleted_thread_ids = set()
+        affected_thread_ids = set()
         with transaction.atomic():
             for post in queryset.select_related('board', 'thread'):
                 if post.thread_id in deleted_thread_ids:
@@ -918,6 +991,7 @@ class PostAdmin(admin.ModelAdmin):
                 p_board = post.board
                 if post.is_op:
                     deleted_thread_ids.add(thread.id)
+                    affected_thread_ids.discard(thread.id)
                     for rep in thread.posts.all():
                         delete_post_media(rep)
                     thread.delete()
@@ -935,6 +1009,7 @@ class PostAdmin(admin.ModelAdmin):
                     Thread.objects.filter(id=thread.id).update(
                         post_count=Greatest(F('post_count') - 1, 0)
                     )
+                    affected_thread_ids.add(thread.id)
                     log_staff_action(
                         staff_user=request.user,
                         action='delete_post',
@@ -943,6 +1018,10 @@ class PostAdmin(admin.ModelAdmin):
                         post_num=p_num,
                         ip_hash=p_ip,
                     )
+            for t_id in affected_thread_ids:
+                th = Thread.objects.select_related('board').filter(id=t_id).first()
+                if th:
+                    recalculate_thread_bump(th)
 
     @admin.action(description="BAN: Issue 3-day global ban to selected poster(s)", permissions=['change'])
     def ban_ip_hash_3_days(self, request, queryset):
@@ -989,6 +1068,7 @@ class PostAdmin(admin.ModelAdmin):
             return
 
         deleted_thread_ids = set()
+        affected_thread_ids = set()
         with transaction.atomic():
             matching_qs = Post.objects.filter(ip_hash__in=ip_hashes).select_related('board', 'thread')
             scoped_ids = get_scoped_board_ids(request.user)
@@ -1004,6 +1084,7 @@ class PostAdmin(admin.ModelAdmin):
                 p_board = post.board
                 if post.is_op:
                     deleted_thread_ids.add(thread.id)
+                    affected_thread_ids.discard(thread.id)
                     for rep in thread.posts.all():
                         delete_post_media(rep)
                     thread.delete()
@@ -1021,6 +1102,7 @@ class PostAdmin(admin.ModelAdmin):
                     Thread.objects.filter(id=thread.id).update(
                         post_count=Greatest(F('post_count') - 1, 0)
                     )
+                    affected_thread_ids.add(thread.id)
                     log_staff_action(
                         staff_user=request.user,
                         action='delete_post',
@@ -1029,6 +1111,10 @@ class PostAdmin(admin.ModelAdmin):
                         post_num=p_num,
                         ip_hash=p_ip,
                     )
+            for t_id in affected_thread_ids:
+                th = Thread.objects.select_related('board').filter(id=t_id).first()
+                if th:
+                    recalculate_thread_bump(th)
 
         self.message_user(request, f"Purged {len(matching_posts)} posts associated with {len(ip_hashes)} IP hash(es).")
 
@@ -1053,45 +1139,6 @@ class BanAdmin(admin.ModelAdmin):
             if scoped_ids is not None:
                 kwargs['queryset'] = Board.objects.filter(id__in=scoped_ids)
         return super().formfield_for_foreignkey(db_field, request, **kwargs)
-
-    def delete_model(self, request, obj):
-        with transaction.atomic():
-            op = obj.posts.filter(is_op=True).first()
-            p_num = op.post_num if op else None
-            p_ip = op.ip_hash if op else ""
-            p_board = obj.board
-            t_id = obj.id
-            for rep in obj.posts.all():
-                delete_post_media(rep)
-            obj.delete()
-            log_staff_action(
-                staff_user=request.user,
-                action='delete_thread',
-                board=p_board,
-                details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin",
-                post_num=p_num,
-                ip_hash=p_ip,
-            )
-
-    def delete_queryset(self, request, queryset):
-        with transaction.atomic():
-            for thread in queryset.select_related('board'):
-                op = thread.posts.filter(is_op=True).first()
-                p_num = op.post_num if op else None
-                p_ip = op.ip_hash if op else ""
-                p_board = thread.board
-                t_id = thread.id
-                for rep in thread.posts.all():
-                    delete_post_media(rep)
-                thread.delete()
-                log_staff_action(
-                    staff_user=request.user,
-                    action='delete_thread',
-                    board=p_board,
-                    details=f"Deleted thread {t_id} (OP No. {p_num or '?'}) via admin bulk delete",
-                    post_num=p_num,
-                    ip_hash=p_ip,
-                )
 
     def get_form(self, request, obj=None, **kwargs):
         form = super().get_form(request, obj, **kwargs)

@@ -1,0 +1,23 @@
+{% if user.is_staff and can_mod_board %}
+<span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
+    {% if perms.board.add_ban %}
+        [<a href="{% url 'board:post_actions' board.uri post.id %}#ban" onclick="openBanModal('{{ post.id }}', '{{ post.post_num }}', false); return false;" title="Ban poster">Ban</a>]
+        {% if perms.board.delete_post %}[<a href="{% url 'board:post_actions' board.uri post.id %}?bandelete=1#ban" onclick="openBanModal('{{ post.id }}', '{{ post.post_num }}', true); return false;" title="Ban poster and delete post">B&amp;D</a>]{% endif %}
+    {% endif %}
+    {% if perms.board.delete_post and post.has_any_media %}
+        [<a href="{% url 'board:post_actions' board.uri post.id %}#delete" onclick="quickModAction('{% url 'board:mod_delete' board.uri %}', {delete_post: '{{ post.id }}', file_only: 'on'}, 'Delete file only on No. {{ post.post_num }}?'); return false;" title="Delete file only">F</a>]
+    {% endif %}
+    {% if perms.board.change_post and post.has_any_media %}
+        [<a href="{% url 'board:post_actions' board.uri post.id %}#spoiler" onclick="quickModAction('{% url 'board:mod_spoiler' board.uri %}', {post_id: '{{ post.id }}'}, '{% if post.is_spoiler %}Unspoiler{% else %}Spoiler{% endif %} media on No. {{ post.post_num }}?'); return false;" title="Toggle spoiler on media">S</a>]
+    {% endif %}
+    {% if perms.board.change_post %}
+        [<a href="{% url 'board:post_actions' board.uri post.id %}#warn" onclick="openNoticeModal('{{ post.id }}', '{{ post.post_num }}'); return false;" title="Attach public notice">Warn</a>]
+    {% endif %}
+    {% if perms.board.delete_post and post.ip_hash %}
+        [<a href="{% url 'board:post_actions' board.uri post.id %}#purge" onclick="quickModAction('{% url 'board:mod_purge_poster' board.uri %}', {post_id: '{{ post.id }}', scope: 'board'}, 'Purge ALL posts by this poster on /{{ board.uri }}/?'); return false;" title="Purge all posts by this poster on /{{ board.uri }}/">D+</a>]
+    {% endif %}
+    {% if post.ip_hash %}
+        [<a href="{% url 'board:mod_poster_dossier' post.ip_hash %}" title="View hashed poster dossier &amp; staff notes">IP</a>]
+    {% endif %}
+</span>
+{% endif %}

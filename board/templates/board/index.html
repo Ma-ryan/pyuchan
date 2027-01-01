@@ -23,8 +23,10 @@
 <!-- Posting Form Container -->
 <div class="post-form-container"
      id="post-box"
+     data-board-uri="{{ board.uri }}"
      data-forced-anon="{% if board.forced_anonymity %}1{% else %}0{% endif %}"
      data-allow-files="{% if board.allow_files %}1{% else %}0{% endif %}"
+     data-max-files="{{ board.effective_max_files }}"
      data-allow-spoilers="{% if board.allow_spoilers %}1{% else %}0{% endif %}"
      data-anon-name="{{ board.effective_default_anonymous_name }}"
      data-max-body="{{ board.effective_max_body_length }}">
@@ -131,7 +133,7 @@
     <div class="board-rules-blotter">
         <ul>
             {% if board.allow_files %}
-                <li>Supported file types: {{ board.effective_file_summary }}. Maximum file size: <strong>{{ board.effective_max_file_size_display }}</strong>.</li>
+                <li>Supported file types: {{ board.effective_file_summary }}. Maximum file size: <strong>{{ board.effective_max_file_size_display }}</strong>{% if board.effective_max_files > 1 %} (up to <strong>{{ board.effective_max_files }} files</strong> per post){% endif %}.</li>
                 {% if not board.effective_strip_metadata %}
                     <li>Image metadata stripping is <strong>disabled</strong> on this board &mdash; EXIF/metadata in uploaded files will be preserved.</li>
                 {% endif %}
@@ -171,6 +173,7 @@
     [<a href="{% url 'board:archive' board.uri %}">Archive</a>]
     [<a href="{% url 'board:search' board.uri %}">Search</a>]
     [<a href="{% url 'board:rules' board.uri %}">Rules</a>]
+    {% if enable_rss_feeds %}[<a href="{% url 'board:board_rss' board.uri %}">RSS</a>]{% endif %}
     [<a href="#bottom">Bottom</a>]
 </div>
 
@@ -184,44 +187,8 @@
     {% for item in thread_previews %}
         <div class="thread" id="t{{ item.thread.id }}">
             <!-- Opening Post (OP) -->
-            <div class="op" id="p{{ item.op.post_num }}">
-                {% if item.op.image %}
-                    <div class="file-info">
-                        File: <a href="{{ item.op.image.url }}" target="_blank">{{ item.op.file_name }}</a>
-                        ({{ item.op.file_size|filesizeformat }}{% if item.op.image_width and item.op.image_height %}, {{ item.op.image_width }}x{{ item.op.image_height }}{% endif %}{% if item.op.formatted_duration %}, {{ item.op.formatted_duration }}{% endif %})
-                        {% if item.op.is_spoiler %}
-                            <strong style="color: #af0a0f; margin-left: 4px;">[Spoiler Image]</strong>
-                        {% endif %}
-                    </div>
-                    {% include 'board/metadata_viewer_partial.html' with post=item.op board=board %}
-                    <div class="op-media">
-                        {% if item.op.is_video %}
-                            <details class="inline-media">
-                                <summary>
-                                    <img src="{{ item.op.thumbnail_url }}" alt="No. {{ item.op.post_num }}">
-                                </summary>
-                                <div>
-                                    <span class="close-video-btn js-only">[Close Video]</span>
-                                    <label class="video-loop-label js-only"><input type="checkbox" class="video-loop-toggle" checked> Loop</label>
-                                    <video controls loop class="inline-video">
-                                        <source src="{{ item.op.image.url }}">
-                                    </video>
-                                </div>
-                            </details>
-                        {% else %}
-                            <a href="{{ item.op.image.url }}" target="_blank">
-                                <img src="{{ item.op.thumbnail_url }}" alt="No. {{ item.op.post_num }}" {% if item.op.is_non_image %}class="file-icon"{% endif %}>
-                            </a>
-                        {% endif %}
-                    </div>
-                    {% if item.op.is_playable_audio %}
-                        <audio controls preload="none" class="inline-audio" src="{{ item.op.image.url }}"></audio>
-                    {% endif %}
-                {% elif item.op.is_file_deleted %}
-                    <div class="file-info">
-                        <span style="font-weight: bold; color: #af0a0f;">[File Deleted]</span>
-                    </div>
-                {% endif %}
+            <div class="op{% if item.op_is_own %} own-post{% endif %}" id="p{{ item.op.post_num }}" data-post-num="{{ item.op.post_num }}"{% if item.op_poster_id %} data-poster-id="{{ item.op_poster_id.id }}"{% endif %}>
+                {% include 'board/post_media_partial.html' with post=item.op board=board is_op=True %}
 
                 <div class="op-meta">
                     <a href="javascript:void(0);" class="qol-btn hide-post-btn js-only" data-hide-type="thread" data-hide-key="{{ board.uri }}:t{{ item.thread.id }}" data-hide-label="Thread No. {{ item.op.post_num }}" title="Hide thread">[−]</a>
@@ -238,6 +205,14 @@
                     {% endif %}
                     {% if item.op.tripcode %}<span class="post-tripcode">{{ item.op.tripcode }}</span>{% endif %}
                     {% if item.op.safe_email_href %}</a>{% endif %}
+                    {% if item.op_is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+                    {% if item.op_poster_id %}
+                        <a href="{% url 'board:thread' board.uri item.thread.id %}?highlight_id={{ item.op_poster_id.id }}"
+                           class="poster-id-badge"
+                           data-poster-id="{{ item.op_poster_id.id }}"
+                           style="background: {{ item.op_poster_id.bg }}; color: {{ item.op_poster_id.fg }};"
+                           title="Highlight posts by ID {{ item.op_poster_id.id }}">ID: {{ item.op_poster_id.id }}</a>
+                    {% endif %}
                     {% if item.op.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                     {{ item.op.created_at|post_date }}
                     <a href="{% url 'board:thread' board.uri item.thread.id %}#p{{ item.op.post_num }}" class="post-num" data-num="{{ item.op.post_num }}">No. {{ item.op.post_num }}</a>
@@ -246,6 +221,8 @@
 
                     {% if item.thread.is_sticky %} <strong>[Sticky]</strong>{% endif %}
                     {% if item.thread.is_locked %} <strong>[Locked]</strong>{% endif %}
+                    {% if item.thread.is_bumplocked %} <strong>[Bumplocked]</strong>{% endif %}
+                    {% if item.thread.is_cyclical %} <strong>[Cyclical]</strong>{% endif %}
 
                     {% if item.op_backlinks %}
                         <span class="post-backlinks">
@@ -259,12 +236,7 @@
                         </span>
                     {% endif %}
 
-                    {% if user.is_staff and can_mod_board and perms.board.add_ban or user.is_staff and can_mod_board and perms.board.change_post %}
-                        <span class="mod-controls" style="font-size: 8pt; margin-left: 6px;">
-                            {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#ban" onclick="openBanModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Ban</a>]{% endif %}
-                            {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri item.op.id %}#warn" onclick="openNoticeModal('{{ item.op.id }}', '{{ item.op.post_num }}'); return false;">Warn</a>]{% endif %}
-                        </span>
-                    {% endif %}
+                    {% include 'board/mod_post_controls_partial.html' with post=item.op board=board can_mod_board=can_mod_board %}
                 </div>
 
                 <div class="post-content">
@@ -380,7 +352,7 @@
         <div style="margin-bottom: 6px;">
             {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
             <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
-            <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
+            <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban" id="banDeleteAfter"> Delete Post</label>
             <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
         </div>
         <div style="margin-bottom: 8px;">
@@ -396,10 +368,12 @@
     </form>
 </dialog>
 <script>
-    function openBanModal(postId, postNum) {
+    function openBanModal(postId, postNum, deleteAfter) {
         document.getElementById('banPostId').value = postId;
         document.getElementById('banPostNum').textContent = postNum;
         document.getElementById('banPermanent').checked = false;
+        var delCb = document.getElementById('banDeleteAfter');
+        if (delCb) delCb.checked = !!deleteAfter;
         togglePermanent(false);
         document.getElementById('banModal').showModal();
     }

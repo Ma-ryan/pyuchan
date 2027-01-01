@@ -48,6 +48,14 @@
         {% csrf_token %}
         <button type="submit">{% if thread.is_locked %}Unlock{% else %}Lock{% endif %}</button>
     </form>
+    <form method="post" action="{% url 'board:mod_toggle_thread' board.uri thread.id 'bumplock' %}" style="display:inline; margin: 0 3px;">
+        {% csrf_token %}
+        <button type="submit">{% if thread.is_bumplocked %}Un-bumplock{% else %}Bumplock{% endif %}</button>
+    </form>
+    <form method="post" action="{% url 'board:mod_toggle_thread' board.uri thread.id 'cycle' %}" style="display:inline; margin: 0 3px;">
+        {% csrf_token %}
+        <button type="submit">{% if thread.is_cyclical %}Uncycle{% else %}Cycle{% endif %}</button>
+    </form>
     <details class="mod-move-details" style="display: inline-block; margin-left: 4px; vertical-align: middle;">
         <summary style="cursor: pointer; display: inline-block; padding: 1px 6px; border: 1px solid #888; background: #eee; color: #000; font-size: 8.5pt;">Move</summary>
         <form method="post" action="{% url 'board:mod_move_thread' board.uri thread.id %}" style="display: inline-block; margin-left: 4px;">
@@ -73,9 +81,19 @@
                 <small>({{ total_posts }})</small>
                 {% if thread.is_sticky %} <small>[Sticky]</small>{% endif %}
                 {% if thread.is_locked %} <small>[Locked]</small>{% endif %}
+                {% if thread.is_bumplocked %} <small>[Bumplocked]</small>{% endif %}
+                {% if thread.is_cyclical %} <small>[Cyclical]</small>{% endif %}
                 {% if thread.is_archived %} <small>[Archived]</small>{% endif %}
             </h2>
             <div class="k-threadnavigation">
+                {% if thread_stats %}
+                <span class="thread-stats-bar" style="font-size: 8pt; margin-right: 6px;">
+                    R:<strong id="stat-replies">{{ thread_stats.reply_count }}</strong>
+                    I:<strong id="stat-images">{{ thread_stats.image_count }}</strong>
+                    P:<strong id="stat-posters">{{ thread_stats.unique_posters }}</strong>
+                    Pg:<strong id="stat-page">{% if thread_stats.thread_page %}{{ thread_stats.thread_page }}{% else %}Arch{% endif %}</strong>
+                </span>
+                {% endif %}
                 <a href="javascript:void(0);" class="qol-btn watch-thread-btn js-only" data-watch-key="{{ board.uri }}:{{ thread.id }}" data-board="{{ board.uri }}" data-thread-id="{{ thread.id }}" data-op-num="{{ op_item.post.post_num }}" data-url="{% url 'board:thread' board.uri thread.id %}" data-title="{{ op_item.post.subject|default:op_item.post.content|truncatechars:50 }}">[Watch]</a>
                 <a href="{% url 'board:rules' board.uri %}">[Rules]</a>
             </div>
@@ -83,7 +101,7 @@
 
         <div class="replies">
             <!-- Post #1 (OP) -->
-            <div class="op k-reply" id="p{{ op_item.post.post_num }}">
+            <div class="op k-reply{% if op_item.is_own %} own-post{% endif %}{% if op_item.is_highlighted_poster %} poster-highlighted{% endif %}" id="p{{ op_item.post.post_num }}" data-post-num="{{ op_item.post.post_num }}"{% if op_item.poster_id %} data-poster-id="{{ op_item.poster_id.id }}"{% endif %}>
                 <h3 class="k-reply-head">
                     <span class="k-replynum">
                         <a href="?quote={{ op_item.post.post_num }}#post-box" class="post-num" data-num="{{ op_item.post.post_num }}" title="Quote No. {{ op_item.post.post_num }}">1</a>
@@ -99,14 +117,26 @@
                     {% endif %}
                     {% if op_item.post.tripcode %}<span class="post-tripcode">{{ op_item.post.tripcode }}</span>{% endif %}
                     {% if op_item.post.safe_email_href %}</a>{% endif %}
+                    {% if op_item.is_own %}<span class="own-post-tag">(You)</span>{% endif %}
+                    {% if op_item.poster_id %}
+                        <a href="{% if highlight_id == op_item.poster_id.id %}{% url 'board:thread' board.uri thread.id %}{% else %}?highlight_id={{ op_item.poster_id.id }}{% endif %}"
+                           class="poster-id-badge"
+                           data-poster-id="{{ op_item.poster_id.id }}"
+                           style="background: {{ op_item.poster_id.bg }}; color: {{ op_item.poster_id.fg }};">ID: {{ op_item.poster_id.id }}</a>
+                    {% endif %}
                     {% if op_item.post.is_sage %}<span class="post-sage" title="Did not bump thread">[sage]</span>{% endif %}
                     : {{ op_item.post.created_at|post_date }}
                     <a href="#p{{ op_item.post.post_num }}" class="k-post-no post-quote-trigger" data-num="{{ op_item.post.post_num }}" title="Quote No. {{ op_item.post.post_num }}">No. {{ op_item.post.post_num }}</a>
                     {% if op_item.post.image %}
-                        <span class="k-filesize">
-                            (<a href="{{ op_item.post.image.url }}" target="_blank">{{ op_item.post.file_name }}</a>,
-                            <em>{{ op_item.post.file_size|filesizeformat }}{% if op_item.post.image_width and op_item.post.image_height %}, {{ op_item.post.image_width }}x{{ op_item.post.image_height }}{% endif %}{% if op_item.post.formatted_duration %}, {{ op_item.post.formatted_duration }}{% endif %}</em>{% if op_item.post.is_spoiler %} <strong class="k-spoiler-tag">[Spoiler]</strong>{% endif %})
-                        </span>
+                        {% if op_item.post.active_attachments %}
+                            <span class="k-filesize">({{ op_item.post.active_attachments|length|add:1 }} files)</span>
+                        {% else %}
+                            <span class="k-filesize">
+                                (<a href="{{ op_item.post.image.url }}" target="_blank" title="{{ op_item.post.file_name }}">{{ op_item.post.file_name|trim_filename:40 }}</a>
+                                <a href="{{ op_item.post.image.url }}" download="{{ op_item.post.file_name }}" class="file-dl-link" title="Download as {{ op_item.post.file_name }}">[&darr;]</a>,
+                                <em>{{ op_item.post.file_size|filesizeformat }}{% if op_item.post.image_width and op_item.post.image_height %}, {{ op_item.post.image_width }}x{{ op_item.post.image_height }}{% endif %}{% if op_item.post.formatted_duration %}, {{ op_item.post.formatted_duration }}{% endif %}</em>{% if op_item.post.is_spoiler %} <strong class="k-spoiler-tag">[Spoiler]</strong>{% endif %})
+                            </span>
+                        {% endif %}
                     {% elif op_item.post.is_file_deleted %}
                         <span class="k-filesize"><strong class="k-spoiler-tag">[File Deleted]</strong></span>
                     {% endif %}
@@ -125,10 +155,7 @@
 
                     <span class="k-deletebutton">
                         [<a href="{% url 'board:post_actions' board.uri op_item.post.id %}" onclick="openKarehaDelModal({{ op_item.post.id }}, {{ op_item.post.post_num }}, {% if op_item.post.image %}true{% else %}false{% endif %}); return false;">Del</a>]
-                        {% if user.is_staff and can_mod_board %}
-                            {% if perms.board.add_ban %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#ban" onclick="openBanModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Ban</a>]{% endif %}
-                            {% if perms.board.change_post %}[<a href="{% url 'board:post_actions' board.uri op_item.post.id %}#warn" onclick="openNoticeModal('{{ op_item.post.id }}', '{{ op_item.post.post_num }}'); return false;">Warn</a>]{% endif %}
-                        {% endif %}
+                        {% include 'board/mod_post_controls_partial.html' with post=op_item.post board=board can_mod_board=can_mod_board %}
                     </span>
                 </h3>
                 {% include 'board/kareha_media_partial.html' with post=op_item.post is_op=True %}
@@ -189,8 +216,10 @@
 
         <!-- Classic Kareha Bottom Reply Form -->
         <div id="post-box"
+             data-board-uri="{{ board.uri }}"
              data-forced-anon="{% if board.forced_anonymity %}1{% else %}0{% endif %}"
              data-allow-files="{% if board.effective_allow_files %}1{% else %}0{% endif %}"
+             data-max-files="{{ board.effective_max_files }}"
              data-allow-spoilers="{% if board.allow_spoilers %}1{% else %}0{% endif %}"
              data-anon-name="{{ board.effective_default_anonymous_name }}"
              data-max-body="{{ board.effective_max_body_length }}">
@@ -356,7 +385,7 @@
         <div style="margin-bottom: 6px;">
             {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
             <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
-            <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
+            <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban" id="banDeleteAfter"> Delete Post</label>
             <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
         </div>
         <div style="margin-bottom: 8px;">
@@ -372,10 +401,12 @@
     </form>
 </dialog>
 <script>
-    function openBanModal(postId, postNum) {
+    function openBanModal(postId, postNum, deleteAfter) {
         document.getElementById('banPostId').value = postId;
         document.getElementById('banPostNum').textContent = postNum;
         document.getElementById('banPermanent').checked = false;
+        var delCb = document.getElementById('banDeleteAfter');
+        if (delCb) delCb.checked = !!deleteAfter;
         togglePermanent(false);
         document.getElementById('banModal').showModal();
     }

@@ -24,7 +24,21 @@
         {% if post.is_op %}<strong>(OP)</strong>{% endif %}
         {% if post.image %}
             <div style="font-size: 8.5pt; margin-top: 3px;">
-                File: <a href="{{ post.image.url }}" target="_blank">{{ post.file_name }}</a> ({{ post.file_size|filesizeformat }})
+                File: <a href="{{ post.image.url }}" target="_blank" title="{{ post.file_name }}">{{ post.file_name|trim_filename:40 }}</a>
+                <a href="{{ post.image.url }}" download="{{ post.file_name }}" class="file-dl-link" title="Download as {{ post.file_name }}">[&darr;]</a>
+                ({{ post.file_size|filesizeformat }}){% if post.is_spoiler %} <strong style="color: #af0a0f;">[Spoiler]</strong>{% endif %}
+            </div>
+        {% endif %}
+        {% for att in post.active_attachments %}
+            <div style="font-size: 8.5pt; margin-top: 2px;">
+                File #{{ forloop.counter|add:1 }}: <a href="{{ att.image.url }}" target="_blank" title="{{ att.file_name }}">{{ att.file_name|trim_filename:40 }}</a>
+                <a href="{{ att.image.url }}" download="{{ att.file_name }}" class="file-dl-link" title="Download as {{ att.file_name }}">[&darr;]</a>
+                ({{ att.file_size|filesizeformat }}){% if att.is_spoiler %} <strong style="color: #af0a0f;">[Spoiler]</strong>{% endif %}
+            </div>
+        {% endfor %}
+        {% if user.is_staff and can_mod_board and post.ip_hash %}
+            <div style="font-size: 8.5pt; margin-top: 4px;">
+                Staff Dossier: <a href="{% url 'board:mod_poster_dossier' post.ip_hash %}">View Poster History &amp; Notes ({{ post.ip_hash|slice:":12" }}...)</a>
             </div>
         {% endif %}
         {% if post.content %}
@@ -41,7 +55,7 @@
             <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}">
             <div style="margin-bottom: 8px;">
                 <label>Deletion Password: <input type="password" name="password" size="20" autocomplete="current-password"></label>
-                {% if post.image %}
+                {% if post.has_any_media %}
                     <label style="margin-left: 8px;"><input type="checkbox" name="file_only"> File only</label>
                 {% endif %}
             </div>
@@ -69,6 +83,19 @@
             </div>
         </form>
     </fieldset>
+
+    {% if user.is_staff and can_mod_board and perms.board.change_post and post.has_any_media %}
+    <!-- Staff: Toggle Spoiler [S] -->
+    <fieldset id="spoiler" style="margin-bottom: 12px; padding: 10px; border: 1px solid var(--hr-color, #b7c5d9);">
+        <legend><strong>Staff: Toggle Spoiler [S]</strong></legend>
+        <form method="post" action="{% url 'board:mod_spoiler' board.uri %}">
+            {% csrf_token %}
+            <input type="hidden" name="post_id" value="{{ post.id }}">
+            <input type="hidden" name="next" value="{% url 'board:thread' board.uri post.thread_id %}#p{{ post.post_num }}">
+            <button type="submit">{% if post.is_spoiler %}Remove Spoiler Flag{% else %}Mark Media as Spoiler{% endif %}</button>
+        </form>
+    </fieldset>
+    {% endif %}
 
     {% if user.is_staff and can_mod_board and perms.board.change_post %}
     <!-- Staff: Public Notice / Warning -->
@@ -117,7 +144,7 @@
             <div style="margin-bottom: 6px;">
                 {% if can_global_ban %}<label><input type="checkbox" name="is_global"> Global Ban</label>{% endif %}
                 <label style="margin-left: 8px;"><input type="checkbox" name="is_range_ban"> Range Ban (/24 or /64)</label>
-                <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"> Delete Post</label>
+                <label style="margin-left: 8px;"><input type="checkbox" name="delete_after_ban"{% if request.GET.bandelete == '1' %} checked{% endif %}> Delete Post</label>
                 <label style="margin-left: 8px;"><input type="checkbox" name="ban_file_hash"> Ban File Hash</label>
             </div>
             <div style="margin-bottom: 8px;">
@@ -130,6 +157,27 @@
                 <button type="submit">Execute Ban</button>
             </div>
         </form>
+    </fieldset>
+    {% endif %}
+
+    {% if user.is_staff and can_mod_board and perms.board.delete_post and post.ip_hash %}
+    <!-- Staff: Purge All Posts by Poster Hash [D+] / [D++] -->
+    <fieldset id="purge" style="margin-top: 12px; padding: 10px; border: 1px solid #ba2121;">
+        <legend><strong style="color: #af0a0f;">Staff: Purge All Posts by This Poster</strong></legend>
+        <form method="post" action="{% url 'board:mod_purge_poster' board.uri %}" style="display: inline-block; margin-right: 10px;">
+            {% csrf_token %}
+            <input type="hidden" name="post_id" value="{{ post.id }}">
+            <input type="hidden" name="scope" value="board">
+            <button type="submit" class="staff-btn">[D+] Purge All on /{{ board.uri }}/</button>
+        </form>
+        {% if can_global_ban %}
+        <form method="post" action="{% url 'board:mod_purge_poster' board.uri %}" style="display: inline-block;">
+            {% csrf_token %}
+            <input type="hidden" name="post_id" value="{{ post.id }}">
+            <input type="hidden" name="scope" value="global">
+            <button type="submit" class="staff-btn">[D++] Purge Across ALL Boards</button>
+        </form>
+        {% endif %}
     </fieldset>
     {% endif %}
 </div>

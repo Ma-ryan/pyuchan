@@ -23,7 +23,7 @@
             {% endif %}
         })();
     </script>
-    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=34">
+    <link rel="stylesheet" id="board-style" href="{% static 'board/css/' %}{{ current_style|style_css_filename }}?v=37">
     <link rel="stylesheet" href="{% static 'board/css/homepage.css' %}?v=2">
     <noscript><style>.js-only { display: none !important; }</style></noscript>
     <script>
@@ -34,7 +34,7 @@
             var link = document.getElementById('board-style');
             if (link) {
                 var baseUrl = "{% static 'board/css/' %}";
-                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=34';
+                link.href = baseUrl + (styleMap[style] || 'burichan.css') + '?v=37';
             }
         })();
     </script>

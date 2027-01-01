@@ -16,7 +16,7 @@ from .conf import (
 )
 from .jxl import validate_jxl_before_decode
 from .media_metadata import extract_image_metadata
-from .models import Post
+from .models import Post, PostAttachment
 
 # Protect worker memory from decompression floods
 Image.MAX_IMAGE_PIXELS = 64_000_000
@@ -62,43 +62,29 @@ def get_video_metadata(filepath: str, file_ext: str = "") -> tuple[int, int, flo
         return 0, 0, 0.0
 
 
-@db_task()
-def process_post_media_task(post_id: int):
-    """
-    Background worker task to generate thumbnails and calculate dimensions.
-    Enforces strict demuxer pinning, protocol sandboxing, and subprocess timeouts.
-    """
+def _process_single_media_record(record, board, is_attachment: bool = False):
+    if not record.image or not os.path.isfile(record.image.path):
+        return
+    if record.is_non_image:
+        return
+
+    filepath = record.image.path
     try:
-        post = Post.objects.select_related('board').get(id=post_id)
-    except Post.DoesNotExist:
-        return
-
-    if not post.image or not os.path.isfile(post.image.path):
-        return
-
-    if post.is_non_image:
-        return
-
-    filepath = post.image.path
-
-    try:
-        if post.is_video:
-            demuxer = _VIDEO_DEMUXER_BY_EXT.get(post.file_ext)
+        if record.is_video:
+            demuxer = _VIDEO_DEMUXER_BY_EXT.get(record.file_ext)
             if not demuxer:
-                raise ValueError(f"Unsupported video extension: {post.file_ext}")
+                raise ValueError(f"Unsupported video extension: {record.file_ext}")
 
-            width, height, duration = get_video_metadata(filepath, post.file_ext)
+            width, height, duration = get_video_metadata(filepath, record.file_ext)
             if width <= 0 or height <= 0:
                 raise ValueError("Invalid or non-video stream.")
 
-            post.image_width = width
-            post.image_height = height
-            post.media_duration = round(duration, 2) if duration > 0 else None
+            record.image_width = width
+            record.image_height = height
+            record.media_duration = round(duration, 2) if duration > 0 else None
 
-            # Seek to 1s only if video is long enough; short loops (< 1.5s) capture frame 0
             seek_pos = "00:00:01" if duration >= 1.5 else "00:00:00"
-
-            thumb_filename = f"{post.file_hash[:16]}_thumb.webp"
+            thumb_filename = f"{record.file_hash[:16]}_thumb.webp"
             tmp_path = None
             try:
                 with tempfile.NamedTemporaryFile(suffix=".webp", delete=False) as tmp_f:
@@ -122,7 +108,7 @@ def process_post_media_task(post_id: int):
                     raise RuntimeError("FFmpeg produced an empty thumbnail.")
 
                 with open(tmp_path, "rb") as tf:
-                    post.thumbnail.save(thumb_filename, ContentFile(tf.read()), save=False)
+                    record.thumbnail.save(thumb_filename, ContentFile(tf.read()), save=False)
             finally:
                 if tmp_path and os.path.exists(tmp_path):
                     try:
@@ -130,8 +116,8 @@ def process_post_media_task(post_id: int):
                     except OSError:
                         pass
 
-        elif post.is_image:
-            if post.file_ext == '.jxl':
+        elif record.is_image:
+            if record.file_ext == '.jxl':
                 with open(filepath, "rb") as jf:
                     validate_jxl_before_decode(jf, Image.MAX_IMAGE_PIXELS)
             with Image.open(filepath) as img:
@@ -140,7 +126,7 @@ def process_post_media_task(post_id: int):
                 except Exception:
                     pass
 
-                post.image_width, post.image_height = img.size
+                record.image_width, record.image_height = img.size
 
                 thumb_img = img.copy()
                 if getattr(thumb_img, "is_animated", False):
@@ -161,20 +147,35 @@ def process_post_media_task(post_id: int):
                     thumb_img.save(thumb_io, format="JPEG", quality=85)
                     thumb_ext = ".jpg"
 
-                thumb_filename = f"{post.file_hash[:16]}_thumb{thumb_ext}"
-                post.thumbnail.save(thumb_filename, ContentFile(thumb_io.getvalue()), save=False)
+                thumb_filename = f"{record.file_hash[:16]}_thumb{thumb_ext}"
+                record.thumbnail.save(thumb_filename, ContentFile(thumb_io.getvalue()), save=False)
 
-            if post.image_metadata is None and not post.board.effective_strip_metadata:
+            if record.image_metadata is None and not board.effective_strip_metadata:
                 with open(filepath, "rb") as mf:
-                    post.image_metadata = extract_image_metadata(mf.read(), post.file_ext)
+                    record.image_metadata = extract_image_metadata(mf.read(), record.file_ext)
 
-        post.save(update_fields=['thumbnail', 'image_width', 'image_height', 'media_duration', 'image_metadata'])
+        record.save(update_fields=['thumbnail', 'image_width', 'image_height', 'media_duration', 'image_metadata'])
 
     except Exception:
-        # Purge corrupt media on unhandled failure. Route through
-        # delete_post_media() so the file is only removed from disk when no
-        # other post references the same path (migrated uploads can share
-        # filenames). Imported lazily to avoid a circular import: services
-        # imports this module at top level.
-        from .services import delete_post_media
-        delete_post_media(post)
+        from .services import delete_attachment_media, delete_post_media
+        if is_attachment:
+            delete_attachment_media(record)
+        else:
+            delete_post_media(record)
+
+
+@db_task()
+def process_post_media_task(post_id: int):
+    """
+    Background worker task to generate thumbnails and calculate dimensions
+    for both the primary file and any extra PostAttachment files on a post.
+    Enforces strict demuxer pinning, protocol sandboxing, and subprocess timeouts.
+    """
+    try:
+        post = Post.objects.select_related('board').get(id=post_id)
+    except Post.DoesNotExist:
+        return
+
+    _process_single_media_record(post, post.board, is_attachment=False)
+    for att in PostAttachment.objects.filter(post_id=post.id).order_by('order', 'id'):
+        _process_single_media_record(att, post.board, is_attachment=True)
